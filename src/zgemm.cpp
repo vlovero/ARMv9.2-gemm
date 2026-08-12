@@ -3,8 +3,25 @@
 #include <complex>
 #include <cstddef>
 
+#define USE_AGGRESSIVE_CLOBBERING 1
+
+using blasint = int;
+
 
 using zdouble = std::complex<double>;
+constexpr zdouble cdzero(0.0, 0.0);
+constexpr zdouble cdone(1.0, 0.0);
+
+double cimag(zdouble x)
+{
+    return std::imag(x);
+}
+
+
+double creal(zdouble x)
+{
+    return std::real(x);
+}
 
 struct SMEGuard
 {
@@ -22,12 +39,13 @@ constexpr int MC = 128;
 constexpr int KC = 256;
 constexpr int NC = 512;
 
-inline void zgemm_sme_compute_8x8_tile(int current_K, const double *A_ptr, const double *B_ptr, zdouble *C_ptr, size_t ldc, int beta_mode, const zdouble *beta_ptr)
+[[gnu::noinline]] static void zgemm_sme_compute_8x8_tile(int current_K, const double *A_ptr, const double *B_ptr, zdouble *C_ptr, size_t ldc, int beta_mode, const zdouble *beta_ptr)
 {
     size_t ldc_bytes = ldc * sizeof(zdouble);
-    SMEGuard __stream_guard;
+    // SMEGuard __stream_guard;
 
-    asm volatile("ptrue p0.d\n\t"
+    asm volatile("smstart\n\t"
+                 "ptrue p0.d\n\t"
                  "zero {za}\n\t"
                  "cmp %w[beta_mode], #0\n\t"
                  "b.eq 19f\n\t"
@@ -122,32 +140,78 @@ inline void zgemm_sme_compute_8x8_tile(int current_K, const double *A_ptr, const
                  "add w12, w12, #1\n\t"
                  "cmp w12, #8\n\t"
                  "b.ne 200b\n\t"
+                 "smstop\n\t"
+#if USE_AGGRESSIVE_CLOBBERING
+    // Use +&r earlyclobber to prevent output/input register overlap mapping
+    : [a] "+&r"(A_ptr), [b] "+&r"(B_ptr)
+    : [k] "r"(current_K), [c] "r"(C_ptr), [ldc_bytes] "r"(ldc_bytes), [beta_mode] "r"(beta_mode), [beta_ptr] "r"(beta_ptr)
+
+    // Massive clobber list to fully shield against Clang's IPRA and Alias tracking
+    : "x10", "x12", "x13", "x14", "x15", "memory", "cc",
+    // Clobber NEON/Scalar aliases explicitly for Apple Clang
+    "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+    // Clobber SME Scalable registers
+    "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z10", "z11", "z12", "z13", "z14", "z15", "z16", "z17", "z18", "z19", "z20", "z21", "z22", "z23", "z24", "z25", "z26", "z27", "z28", "z29", "z30", "z31",
+    // Clobber predicates and ZA state
+    "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13", "p14", "p15", "za");
+#else
     : [a] "+r"(A_ptr), [b] "+r"(B_ptr)
     : [k] "r"(current_K), [c] "r"(C_ptr), [ldc_bytes] "r"(ldc_bytes), [beta_mode] "r"(beta_mode), [beta_ptr] "r"(beta_ptr)
     // Updated Clobber list to cover all the new registers utilized
+    // : "x10", "w12", "x13", "x14", "x15", "p0", "memory", "cc", "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z10", "z11", "z12", "z13", "z14", "z15", "z30", "z31", "za");
     : "x10", "w12", "x13", "x14", "x15", "p0", "memory", "cc", "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z30", "z31", "za");
+#endif
 }
 
-void zgemm_sme_NN(int M, int N, int K, zdouble alpha, const zdouble *A, int lda, const zdouble *b, int ldb, zdouble beta, zdouble *C, int ldc)
+static zdouble CDMUL(zdouble a, zdouble b, bool conja, bool conjb)
 {
-    alignas(256) thread_local static double A_pack[MC * KC * 2];
-    alignas(256) thread_local static double B_pack[KC * NC * 2];
-#pragma omp parallel for schedule(dynamic, 1)
+    double ra = creal(a);
+    double rb = creal(b);
+    double ia = conja ? -cimag(a) : cimag(a);
+    double ib = conjb ? -cimag(b) : cimag(b);
+    double r1 = ra * rb;
+    double r2 = ia * ib;
+    double r = r1 - r2;
+    double i = (ra + ia) * (rb + ib) - r1 - r2;
+    zdouble res = { r, i };
+    return res;
+}
+
+// #pragma GCC push_options
+// #pragma GCC optimize("O0")
+static void zgemm_sme_NN(int M, int N, int K, const zdouble alpha, const zdouble *A, int lda, const zdouble *b, int ldb, const zdouble beta, zdouble *C, int ldc, bool conja, bool conjb)
+{
+
+    if (alpha == cdzero || K == 0) {
+        if (beta != cdone) {
+            for (int j = 0; j < N; ++j) {
+                for (int i = 0; i < M; ++i) {
+                    C[i + j * ldc] = (beta == cdzero) ? 0.0f : C[i + j * ldc] * beta;
+                }
+            }
+        }
+        return;
+    }
+
+    alignas(256) /*thread_local*/ static double A_pack[MC * KC * 2];
+    alignas(256) /*thread_local*/ static double B_pack[KC * NC * 2];
+    // #pragma omp parallel for schedule(dynamic, 1)
     for (int j = 0; j < N; j += NC) {
         int current_N = std::min(NC, N - j);
         int N_pad = (current_N + 7) & ~7;
         for (int k = 0; k < K; k += KC) {
             int current_K = std::min(KC, K - k);
             size_t panel_stride_B = 16 * (size_t)current_K;
-            int beta_mode = (k == 0) ? ((beta == zdouble(0, 0)) ? 0 : (beta != zdouble(1, 0) ? 1 : 2)) : 2;
+            int beta_mode = (k == 0) ? ((beta == cdzero) ? 0 : (beta != cdone ? 1 : 2)) : 2;
 
+            // memset(A_pack, )
             for (int jj = 0; jj < current_N; jj += 8) {
-                double *__restrict B_out = &B_pack[(jj / 8) * panel_stride_B];
+                double *B_out = &B_pack[(jj / 8) * panel_stride_B];
                 for (int kk = 0; kk < current_K; ++kk) {
                     for (int bc = 0; bc < 8; ++bc) {
-                        zdouble val = (jj + bc < current_N) ? b[(j + jj + bc) * ldb + k + kk] : zdouble(0, 0);
-                        B_out[kk * 16 + bc] = val.real();
-                        B_out[kk * 16 + 8 + bc] = val.imag();
+                        zdouble val = (jj + bc < current_N) ? b[(j + jj + bc) * ldb + k + kk] : cdzero;
+                        B_out[kk * 16 + bc] = creal(val);
+                        B_out[kk * 16 + 8 + bc] = conjb ? -cimag(val) : cimag(val);
                     }
                 }
             }
@@ -156,12 +220,12 @@ void zgemm_sme_NN(int M, int N, int K, zdouble alpha, const zdouble *A, int lda,
                 int M_pad = (current_M + 7) & ~7;
                 size_t panel_stride_A = 16 * (size_t)current_K;
                 for (int ii = 0; ii < current_M; ii += 8) {
-                    double *__restrict A_out = &A_pack[(ii / 8) * panel_stride_A];
+                    double *A_out = &A_pack[(ii / 8) * panel_stride_A];
                     for (int kk = 0; kk < current_K; ++kk) {
                         for (int br = 0; br < 8; ++br) {
-                            zdouble val = (ii + br < current_M) ? A[(k + kk) * lda + i + ii + br] * alpha : zdouble(0, 0);
-                            A_out[kk * 16 + br] = val.real();
-                            A_out[kk * 16 + 8 + br] = val.imag();
+                            zdouble val = (ii + br < current_M) ? CDMUL(A[(k + kk) * lda + i + ii + br], alpha, conja, 0) : cdzero;
+                            A_out[kk * 16 + br] = creal(val);
+                            A_out[kk * 16 + 8 + br] = cimag(val);
                         }
                     }
                 }
@@ -176,11 +240,13 @@ void zgemm_sme_NN(int M, int N, int K, zdouble alpha, const zdouble *A, int lda,
                             zgemm_sme_compute_8x8_tile(current_K, A_ptr, B_ptr, C_ptr, ldc, beta_mode, &beta);
                         }
                         else {
-                            alignas(256) zdouble C_buffer[64];
+                            // SMEGuard __stream_guard;
+                            alignas(256) zdouble C_buffer[64] = { cdzero };
+
+                            // for (int idx = 0; idx < 64; ++idx) {
+                            //     C_buffer[idx] = cdzero;
+                            // }
                             if (beta_mode != 0) {
-                                for (int idx = 0; idx < 64; ++idx) {
-                                    C_buffer[idx] = zdouble(0, 0);
-                                }
                                 for (int bc = 0; bc < current_N_block; ++bc) {
                                     for (int br = 0; br < current_M_block; ++br) {
                                         C_buffer[br + bc * 8] = C_ptr[br + bc * ldc];
@@ -201,10 +267,21 @@ void zgemm_sme_NN(int M, int N, int K, zdouble alpha, const zdouble *A, int lda,
     }
 }
 
-void zgemm_sme_TN(int M, int N, int K, zdouble alpha, const zdouble *A, int lda, const zdouble *b, int ldb, zdouble beta, zdouble *C, int ldc)
+static void zgemm_sme_TN(int M, int N, int K, const zdouble alpha, const zdouble *A, int lda, const zdouble *b, int ldb, const zdouble beta, zdouble *C, int ldc, bool conja, bool conjb)
 {
-    alignas(256) thread_local static double A_pack[MC * KC * 2];
-    alignas(256) thread_local static double B_pack[KC * NC * 2];
+    if (alpha == cdzero || K == 0) {
+        if (beta != cdone) {
+            for (int j = 0; j < N; ++j) {
+                for (int i = 0; i < M; ++i) {
+                    C[i + j * ldc] = (beta == cdzero) ? 0.0f : C[i + j * ldc] * beta;
+                }
+            }
+        }
+        return;
+    }
+
+    alignas(256) /*thread_local*/ static double A_pack[MC * KC * 2];
+    alignas(256) /*thread_local*/ static double B_pack[KC * NC * 2];
 #pragma omp parallel for schedule(dynamic, 1)
     for (int j = 0; j < N; j += NC) {
         int current_N = std::min(NC, N - j);
@@ -212,15 +289,15 @@ void zgemm_sme_TN(int M, int N, int K, zdouble alpha, const zdouble *A, int lda,
         for (int k = 0; k < K; k += KC) {
             int current_K = std::min(KC, K - k);
             size_t panel_stride_B = 16 * (size_t)current_K;
-            int beta_mode = (k == 0) ? ((beta == zdouble(0, 0)) ? 0 : (beta != zdouble(1, 0) ? 1 : 2)) : 2;
+            int beta_mode = (k == 0) ? ((beta == cdzero) ? 0 : (beta != cdone ? 1 : 2)) : 2;
 
             for (int jj = 0; jj < current_N; jj += 8) {
-                double *__restrict B_out = &B_pack[(jj / 8) * panel_stride_B];
+                double *B_out = &B_pack[(jj / 8) * panel_stride_B];
                 for (int kk = 0; kk < current_K; ++kk) {
                     for (int bc = 0; bc < 8; ++bc) {
-                        zdouble val = (jj + bc < current_N) ? b[(j + jj + bc) * ldb + k + kk] : zdouble(0, 0);
-                        B_out[kk * 16 + bc] = val.real();
-                        B_out[kk * 16 + 8 + bc] = val.imag();
+                        zdouble val = (jj + bc < current_N) ? b[(j + jj + bc) * ldb + k + kk] : cdzero;
+                        B_out[kk * 16 + bc] = creal(val);
+                        B_out[kk * 16 + 8 + bc] = conjb ? -cimag(val) : cimag(val);
                     }
                 }
             }
@@ -229,12 +306,12 @@ void zgemm_sme_TN(int M, int N, int K, zdouble alpha, const zdouble *A, int lda,
                 int M_pad = (current_M + 7) & ~7;
                 size_t panel_stride_A = 16 * (size_t)current_K;
                 for (int ii = 0; ii < current_M; ii += 8) {
-                    double *__restrict A_out = &A_pack[(ii / 8) * panel_stride_A];
+                    double *A_out = &A_pack[(ii / 8) * panel_stride_A];
                     for (int kk = 0; kk < current_K; ++kk) {
                         for (int br = 0; br < 8; ++br) {
-                            zdouble val = (ii + br < current_M) ? A[(i + ii + br) * lda + k + kk] * alpha : zdouble(0, 0);
-                            A_out[kk * 16 + br] = val.real();
-                            A_out[kk * 16 + 8 + br] = val.imag();
+                            zdouble val = (ii + br < current_M) ? CDMUL(A[(i + ii + br) * lda + k + kk], alpha, conja, 0) : cdzero;
+                            A_out[kk * 16 + br] = creal(val);
+                            A_out[kk * 16 + 8 + br] = cimag(val);
                         }
                     }
                 }
@@ -249,11 +326,12 @@ void zgemm_sme_TN(int M, int N, int K, zdouble alpha, const zdouble *A, int lda,
                             zgemm_sme_compute_8x8_tile(current_K, A_ptr, B_ptr, C_ptr, ldc, beta_mode, &beta);
                         }
                         else {
-                            alignas(256) zdouble C_buffer[64];
+                            alignas(256) thread_local zdouble C_buffer[64] = { cdzero };
+
+                            for (int idx = 0; idx < 64; ++idx) {
+                                C_buffer[idx] = cdzero;
+                            }
                             if (beta_mode != 0) {
-                                for (int idx = 0; idx < 64; ++idx) {
-                                    C_buffer[idx] = zdouble(0, 0);
-                                }
                                 for (int bc = 0; bc < current_N_block; ++bc) {
                                     for (int br = 0; br < current_M_block; ++br) {
                                         C_buffer[br + bc * 8] = C_ptr[br + bc * ldc];
@@ -274,10 +352,29 @@ void zgemm_sme_TN(int M, int N, int K, zdouble alpha, const zdouble *A, int lda,
     }
 }
 
-void zgemm_sme_NT(int M, int N, int K, zdouble alpha, const zdouble *A, int lda, const zdouble *b, int ldb, zdouble beta, zdouble *C, int ldc)
+static void zgemm_sme_NT(blasint M, blasint N, blasint K, const zdouble alpha, const zdouble *A, blasint lda, const zdouble *b, blasint ldb, const zdouble beta, zdouble *C, blasint ldc, bool conja, bool conjb)
 {
-    alignas(256) thread_local static double A_pack[MC * KC * 2];
-    alignas(256) thread_local static double B_pack[KC * NC * 2];
+    if (alpha == cdzero || K == 0) {
+        if (beta == cdzero) {
+            for (int j = 0; j < N; ++j) {
+                for (int i = 0; i < M; ++i) {
+                    C[i + j * ldc] = cdzero;
+                }
+            }
+        }
+        else {
+            for (int j = 0; j < N; ++j) {
+                for (int i = 0; i < M; ++i) {
+                    C[i + j * ldc] *= beta;
+                }
+            }
+        }
+        return;
+    }
+
+
+    alignas(256) /*thread_local*/ static double A_pack[MC * KC * 2];
+    alignas(256) /*thread_local*/ static double B_pack[KC * NC * 2];
 #pragma omp parallel for schedule(dynamic, 1)
     for (int j = 0; j < N; j += NC) {
         int current_N = std::min(NC, N - j);
@@ -285,15 +382,15 @@ void zgemm_sme_NT(int M, int N, int K, zdouble alpha, const zdouble *A, int lda,
         for (int k = 0; k < K; k += KC) {
             int current_K = std::min(KC, K - k);
             size_t panel_stride_B = 16 * (size_t)current_K;
-            int beta_mode = (k == 0) ? ((beta == zdouble(0, 0)) ? 0 : (beta != zdouble(1, 0) ? 1 : 2)) : 2;
+            int beta_mode = (k == 0) ? ((beta == cdzero) ? 0 : (beta != cdone ? 1 : 2)) : 2;
 
             for (int jj = 0; jj < current_N; jj += 8) {
-                double *__restrict B_out = &B_pack[(jj / 8) * panel_stride_B];
+                double *B_out = &B_pack[(jj / 8) * panel_stride_B];
                 for (int kk = 0; kk < current_K; ++kk) {
                     for (int bc = 0; bc < 8; ++bc) {
-                        zdouble val = (jj + bc < current_N) ? b[(k + kk) * ldb + j + jj + bc] : zdouble(0, 0);
-                        B_out[kk * 16 + bc] = val.real();
-                        B_out[kk * 16 + 8 + bc] = val.imag();
+                        zdouble val = (jj + bc < current_N) ? b[(k + kk) * ldb + j + jj + bc] : cdzero;
+                        B_out[kk * 16 + bc] = creal(val);
+                        B_out[kk * 16 + 8 + bc] = conjb ? -cimag(val) : cimag(val);
                     }
                 }
             }
@@ -302,12 +399,12 @@ void zgemm_sme_NT(int M, int N, int K, zdouble alpha, const zdouble *A, int lda,
                 int M_pad = (current_M + 7) & ~7;
                 size_t panel_stride_A = 16 * (size_t)current_K;
                 for (int ii = 0; ii < current_M; ii += 8) {
-                    double *__restrict A_out = &A_pack[(ii / 8) * panel_stride_A];
+                    double *A_out = &A_pack[(ii / 8) * panel_stride_A];
                     for (int kk = 0; kk < current_K; ++kk) {
                         for (int br = 0; br < 8; ++br) {
-                            zdouble val = (ii + br < current_M) ? A[(k + kk) * lda + i + ii + br] * alpha : zdouble(0, 0);
-                            A_out[kk * 16 + br] = val.real();
-                            A_out[kk * 16 + 8 + br] = val.imag();
+                            zdouble val = (ii + br < current_M) ? CDMUL(A[(k + kk) * lda + i + ii + br], alpha, conja, 0) : cdzero;
+                            A_out[kk * 16 + br] = creal(val);
+                            A_out[kk * 16 + 8 + br] = cimag(val);
                         }
                     }
                 }
@@ -323,10 +420,11 @@ void zgemm_sme_NT(int M, int N, int K, zdouble alpha, const zdouble *A, int lda,
                         }
                         else {
                             alignas(256) zdouble C_buffer[64];
+
+                            for (int idx = 0; idx < 64; ++idx) {
+                                C_buffer[idx] = cdzero;
+                            }
                             if (beta_mode != 0) {
-                                for (int idx = 0; idx < 64; ++idx) {
-                                    C_buffer[idx] = zdouble(0, 0);
-                                }
                                 for (int bc = 0; bc < current_N_block; ++bc) {
                                     for (int br = 0; br < current_M_block; ++br) {
                                         C_buffer[br + bc * 8] = C_ptr[br + bc * ldc];
@@ -347,10 +445,21 @@ void zgemm_sme_NT(int M, int N, int K, zdouble alpha, const zdouble *A, int lda,
     }
 }
 
-void zgemm_sme_TT(int M, int N, int K, zdouble alpha, const zdouble *A, int lda, const zdouble *b, int ldb, zdouble beta, zdouble *C, int ldc)
+static void zgemm_sme_TT(int M, int N, int K, const zdouble alpha, const zdouble *A, int lda, const zdouble *b, int ldb, const zdouble beta, zdouble *C, int ldc, bool conja, bool conjb)
 {
-    alignas(256) thread_local static double A_pack[MC * KC * 2];
-    alignas(256) thread_local static double B_pack[KC * NC * 2];
+    if (alpha == cdzero || K == 0) {
+        if (beta != cdone) {
+            for (int j = 0; j < N; ++j) {
+                for (int i = 0; i < M; ++i) {
+                    C[i + j * ldc] = (beta == cdzero) ? 0.0f : C[i + j * ldc] * beta;
+                }
+            }
+        }
+        return;
+    }
+
+    alignas(256) /*thread_local*/ static double A_pack[MC * KC * 2];
+    alignas(256) /*thread_local*/ static double B_pack[KC * NC * 2];
 #pragma omp parallel for schedule(dynamic, 1)
     for (int j = 0; j < N; j += NC) {
         int current_N = std::min(NC, N - j);
@@ -358,15 +467,15 @@ void zgemm_sme_TT(int M, int N, int K, zdouble alpha, const zdouble *A, int lda,
         for (int k = 0; k < K; k += KC) {
             int current_K = std::min(KC, K - k);
             size_t panel_stride_B = 16 * (size_t)current_K;
-            int beta_mode = (k == 0) ? ((beta == zdouble(0, 0)) ? 0 : (beta != zdouble(1, 0) ? 1 : 2)) : 2;
+            int beta_mode = (k == 0) ? ((beta == cdzero) ? 0 : (beta != cdone ? 1 : 2)) : 2;
 
             for (int jj = 0; jj < current_N; jj += 8) {
-                double *__restrict B_out = &B_pack[(jj / 8) * panel_stride_B];
+                double *B_out = &B_pack[(jj / 8) * panel_stride_B];
                 for (int kk = 0; kk < current_K; ++kk) {
                     for (int bc = 0; bc < 8; ++bc) {
-                        zdouble val = (jj + bc < current_N) ? b[(k + kk) * ldb + j + jj + bc] : zdouble(0, 0);
-                        B_out[kk * 16 + bc] = val.real();
-                        B_out[kk * 16 + 8 + bc] = val.imag();
+                        zdouble val = (jj + bc < current_N) ? b[(k + kk) * ldb + j + jj + bc] : cdzero;
+                        B_out[kk * 16 + bc] = creal(val);
+                        B_out[kk * 16 + 8 + bc] = conjb ? -cimag(val) : cimag(val);
                     }
                 }
             }
@@ -375,12 +484,12 @@ void zgemm_sme_TT(int M, int N, int K, zdouble alpha, const zdouble *A, int lda,
                 int M_pad = (current_M + 7) & ~7;
                 size_t panel_stride_A = 16 * (size_t)current_K;
                 for (int ii = 0; ii < current_M; ii += 8) {
-                    double *__restrict A_out = &A_pack[(ii / 8) * panel_stride_A];
+                    double *A_out = &A_pack[(ii / 8) * panel_stride_A];
                     for (int kk = 0; kk < current_K; ++kk) {
                         for (int br = 0; br < 8; ++br) {
-                            zdouble val = (ii + br < current_M) ? A[(i + ii + br) * lda + k + kk] * alpha : zdouble(0, 0);
-                            A_out[kk * 16 + br] = val.real();
-                            A_out[kk * 16 + 8 + br] = val.imag();
+                            zdouble val = (ii + br < current_M) ? CDMUL(A[(i + ii + br) * lda + k + kk], alpha, conja, 0) : cdzero;
+                            A_out[kk * 16 + br] = creal(val);
+                            A_out[kk * 16 + 8 + br] = cimag(val);
                         }
                     }
                 }
@@ -396,10 +505,11 @@ void zgemm_sme_TT(int M, int N, int K, zdouble alpha, const zdouble *A, int lda,
                         }
                         else {
                             alignas(256) zdouble C_buffer[64];
+
+                            for (int idx = 0; idx < 64; ++idx) {
+                                C_buffer[idx] = cdzero;
+                            }
                             if (beta_mode != 0) {
-                                for (int idx = 0; idx < 64; ++idx) {
-                                    C_buffer[idx] = zdouble(0, 0);
-                                }
                                 for (int bc = 0; bc < current_N_block; ++bc) {
                                     for (int br = 0; br < current_M_block; ++br) {
                                         C_buffer[br + bc * 8] = C_ptr[br + bc * ldc];
@@ -420,20 +530,28 @@ void zgemm_sme_TT(int M, int N, int K, zdouble alpha, const zdouble *A, int lda,
     }
 }
 
-void zgemm_(const char *transa, const char *transb, const int *m, const int *n, const int *k, const zdouble *alpha, const zdouble *a, const int *lda, const zdouble *b, const int *ldb, const zdouble *beta, zdouble *c, const int *ldc)
+extern "C" void zgemm_(const char *transa, const char *transb, const blasint *m, const blasint *n, const blasint *k, const zdouble *alpha, const zdouble *a, const blasint *lda, const zdouble *b, const blasint *ldb, const zdouble *beta, zdouble *c, const blasint *ldc)
 {
     bool trans_a = (*transa == 'T' || *transa == 't' || *transa == 'C' || *transa == 'c');
     bool trans_b = (*transb == 'T' || *transb == 't' || *transb == 'C' || *transb == 'c');
     if (!trans_a && !trans_b) {
-        zgemm_sme_NN(*m, *n, *k, *alpha, a, *lda, b, *ldb, *beta, c, *ldc);
+        bool conja = (*transa == 'R' || *transa == 'r');
+        bool conjb = (*transb == 'R' || *transb == 'r');
+        zgemm_sme_NN(*m, *n, *k, *alpha, a, *lda, b, *ldb, *beta, c, *ldc, conja, conjb);
     }
     else if (trans_a && !trans_b) {
-        zgemm_sme_TN(*m, *n, *k, *alpha, a, *lda, b, *ldb, *beta, c, *ldc);
+        bool conja = (*transa == 'C' || *transa == 'c');
+        bool conjb = (*transb == 'R' || *transb == 'r');
+        zgemm_sme_TN(*m, *n, *k, *alpha, a, *lda, b, *ldb, *beta, c, *ldc, conja, conjb);
     }
     else if (!trans_a && trans_b) {
-        zgemm_sme_NT(*m, *n, *k, *alpha, a, *lda, b, *ldb, *beta, c, *ldc);
+        bool conja = (*transa == 'R' || *transa == 'r');
+        bool conjb = (*transb == 'C' || *transb == 'c');
+        zgemm_sme_NT(*m, *n, *k, *alpha, a, *lda, b, *ldb, *beta, c, *ldc, conja, conjb);
     }
     else {
-        zgemm_sme_TT(*m, *n, *k, *alpha, a, *lda, b, *ldb, *beta, c, *ldc);
+        bool conja = (*transa == 'C' || *transa == 'c');
+        bool conjb = (*transb == 'C' || *transb == 'c');
+        zgemm_sme_TT(*m, *n, *k, *alpha, a, *lda, b, *ldb, *beta, c, *ldc, conja, conjb);
     }
 }

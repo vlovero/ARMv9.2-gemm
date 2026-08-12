@@ -3,10 +3,38 @@
 #include <complex>
 #include <cstddef>
 
+#define USE_AGGRESSIVE_CLOBBERING 1
+
 #define KERNEL_ALPHA 0
 #define USE_VECTORIZED_PACKING 1
 
+using blasint = int;
 using cfloat = std::complex<float>;
+constexpr cfloat czero(0.0, 0.0);
+constexpr cfloat cone(0.0, 0.0);
+
+float cimag(cfloat x)
+{
+    return std::imag(x);
+}
+float creal(cfloat x)
+{
+    return std::real(x);
+}
+
+cfloat CMUL(cfloat a, cfloat b, bool conja, bool conjb)
+{
+    float ra = creal(a);
+    float rb = creal(b);
+    float ia = conja ? -cimag(a) : cimag(a);
+    float ib = conjb ? -cimag(b) : cimag(b);
+    float r1 = ra * rb;
+    float r2 = ia * ib;
+    float r = r1 - r2;
+    float i = (ra + ia) * (rb + ib) - r1 - r2;
+    cfloat res = { r, i };
+    return res;
+}
 
 
 struct SMEGuard
@@ -25,12 +53,13 @@ constexpr int MC = 256;
 constexpr int KC = 512;
 constexpr int NC = 1024;
 
-inline void cgemm_sme_compute_16x16_tile(int current_K, const float *A_ptr, const float *B_ptr, cfloat *C_ptr, size_t ldc, int beta_mode, const cfloat *beta_ptr)
+[[gnu::noinline]] static void cgemm_sme_compute_16x16_tile(int current_K, const float *A_ptr, const float *B_ptr, cfloat *C_ptr, size_t ldc, int beta_mode, const cfloat *beta_ptr)
 {
     size_t ldc_bytes = ldc * sizeof(cfloat);
-    SMEGuard __stream_guard;
+    // SMEGuard __stream_guard;
 
-    asm volatile("ptrue p0.s\n\t"
+    asm volatile("smstart\n\t"
+                 "ptrue p0.s\n\t"
                  "zero {za}\n\t"
                  "cmp %w[beta_mode], #0\n\t"
                  "b.eq 19f\n\t"
@@ -125,16 +154,57 @@ inline void cgemm_sme_compute_16x16_tile(int current_K, const float *A_ptr, cons
                  "add w12, w12, #1\n\t"
                  "cmp w12, #16\n\t"
                  "b.ne 200b\n\t"
+                 "smstop\n\t"
+#if USE_AGGRESSIVE_CLOBBERING
+    // Use +&r earlyclobber to prevent output/input register overlap mapping
+    : [a] "+&r"(A_ptr), [b] "+&r"(B_ptr)
+    : [k] "r"(current_K), [c] "r"(C_ptr), [ldc_bytes] "r"(ldc_bytes), [beta_mode] "r"(beta_mode), [beta_ptr] "r"(beta_ptr)
+
+    // Massive clobber list to fully shield against Clang's IPRA and Alias tracking
+    : "x10", "x12", "x13", "x14", "x15", "memory", "cc",
+    // Clobber NEON/Scalar aliases explicitly for Apple Clang
+    "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+    // Clobber SME Scalable registers
+    "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z10", "z11", "z12", "z13", "z14", "z15", "z16", "z17", "z18", "z19", "z20", "z21", "z22", "z23", "z24", "z25", "z26", "z27", "z28", "z29", "z30", "z31",
+    // Clobber predicates and ZA state
+    "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13", "p14", "p15", "za");
+#else
     : [a] "+r"(A_ptr), [b] "+r"(B_ptr)
     : [k] "r"(current_K), [c] "r"(C_ptr), [ldc_bytes] "r"(ldc_bytes), [beta_mode] "r"(beta_mode), [beta_ptr] "r"(beta_ptr)
-    // Updated Clobber list to cover x15 and z8-z9, z30-z31
+    // Updated Clobber list to cover all the new registers utilized
+    // : "x10", "w12", "x13", "x14", "x15", "p0", "memory", "cc", "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z10", "z11", "z12", "z13", "z14", "z15", "z30", "z31", "za");
     : "x10", "w12", "x13", "x14", "x15", "p0", "memory", "cc", "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z30", "z31", "za");
+#endif
+    // : [a] "+r"(A_ptr), [b] "+r"(B_ptr)
+    // : [k] "r"(current_K), [c] "r"(C_ptr), [ldc_bytes] "r"(ldc_bytes), [beta_mode] "r"(beta_mode), [beta_ptr] "r"(beta_ptr)
+    // // Updated Clobber list to cover x15 and z8-z9, z30-z31
+    // : "x10", "w12", "x13", "x14", "x15", "p0", "memory", "cc", "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z30", "z31", "za");
 }
 
-void cgemm_sme_NN(int M, int N, int K, cfloat alpha, const cfloat *A, int lda, const cfloat *b, int ldb, cfloat beta, cfloat *C, int ldc)
+void cgemm_sme_NN(int M, int N, int K, const cfloat alpha, const cfloat *A, int lda, const cfloat *b, int ldb, const cfloat beta, cfloat *C, int ldc, bool conja, bool conjb)
 {
-    alignas(256) thread_local static float A_pack[MC * KC * 2];
-    alignas(256) thread_local static float B_pack[KC * NC * 2];
+
+    if (alpha == czero || K == 0) {
+        if (beta == czero) {
+            for (int j = 0; j < N; ++j) {
+                for (int i = 0; i < M; ++i) {
+                    C[i + j * ldc] = czero;
+                }
+            }
+        }
+        else {
+            for (int j = 0; j < N; ++j) {
+                for (int i = 0; i < M; ++i) {
+                    C[i + j * ldc] *= beta;
+                }
+            }
+        }
+        return;
+    }
+
+
+    alignas(256) /*thread_local*/ static float A_pack[MC * KC * 2];
+    alignas(256) /*thread_local*/ static float B_pack[KC * NC * 2];
 #pragma omp parallel for schedule(dynamic, 1)
     for (int j = 0; j < N; j += NC) {
         int current_N = std::min(NC, N - j);
@@ -142,15 +212,15 @@ void cgemm_sme_NN(int M, int N, int K, cfloat alpha, const cfloat *A, int lda, c
         for (int k = 0; k < K; k += KC) {
             int current_K = std::min(KC, K - k);
             size_t panel_stride_B = 32 * (size_t)current_K;
-            int beta_mode = (k == 0) ? ((beta == cfloat(0, 0)) ? 0 : (beta != cfloat(1, 0) ? 1 : 2)) : 2;
+            int beta_mode = (k == 0) ? ((beta == czero) ? 0 : (beta != cone ? 1 : 2)) : 2;
 
             for (int jj = 0; jj < current_N; jj += 16) {
                 float *__restrict B_out = &B_pack[(jj / 16) * panel_stride_B];
                 for (int kk = 0; kk < current_K; ++kk) {
                     for (int bc = 0; bc < 16; ++bc) {
-                        cfloat val = (jj + bc < current_N) ? b[(j + jj + bc) * ldb + k + kk] : cfloat(0, 0);
-                        B_out[kk * 32 + bc] = val.real();
-                        B_out[kk * 32 + 16 + bc] = val.imag();
+                        cfloat val = (jj + bc < current_N) ? b[(j + jj + bc) * ldb + k + kk] : czero;
+                        B_out[kk * 32 + bc] = creal(val);
+                        B_out[kk * 32 + 16 + bc] = conjb ? -cimag(val) : cimag(val);
                     }
                 }
             }
@@ -162,9 +232,9 @@ void cgemm_sme_NN(int M, int N, int K, cfloat alpha, const cfloat *A, int lda, c
                     float *__restrict A_out = &A_pack[(ii / 16) * panel_stride_A];
                     for (int kk = 0; kk < current_K; ++kk) {
                         for (int br = 0; br < 16; ++br) {
-                            cfloat val = (ii + br < current_M) ? A[(k + kk) * lda + i + ii + br] * alpha : cfloat(0, 0);
-                            A_out[kk * 32 + br] = val.real();
-                            A_out[kk * 32 + 16 + br] = val.imag();
+                            cfloat val = (ii + br < current_M) ? CMUL(A[(k + kk) * lda + i + ii + br], alpha, conja, 0) : czero;
+                            A_out[kk * 32 + br] = creal(val);
+                            A_out[kk * 32 + 16 + br] = cimag(val);
                         }
                     }
                 }
@@ -180,10 +250,100 @@ void cgemm_sme_NN(int M, int N, int K, cfloat alpha, const cfloat *A, int lda, c
                         }
                         else {
                             alignas(256) cfloat C_buffer[256];
-                            if (beta_mode != 0) {
+                            if (beta_mode == 0) {
                                 for (int idx = 0; idx < 256; ++idx) {
-                                    C_buffer[idx] = cfloat(0, 0);
+                                    C_buffer[idx] = czero;
                                 }
+                            }
+                            for (int bc = 0; bc < current_N_block; ++bc) {
+                                for (int br = 0; br < current_M_block; ++br) {
+                                    C_buffer[br + bc * 16] = C_ptr[br + bc * ldc];
+                                }
+                            }
+                            cgemm_sme_compute_16x16_tile(current_K, A_ptr, B_ptr, C_buffer, 16, beta_mode, &beta);
+                            for (int bc = 0; bc < current_N_block; ++bc) {
+                                for (int br = 0; br < current_M_block; ++br) {
+                                    C_ptr[br + bc * ldc] = C_buffer[br + bc * 16];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void cgemm_sme_TN(int M, int N, int K, const cfloat alpha, const cfloat *A, int lda, const cfloat *b, int ldb, const cfloat beta, cfloat *C, int ldc, bool conja, bool conjb)
+{
+    if (alpha == czero || K == 0) {
+        if (beta == czero) {
+            for (int j = 0; j < N; ++j) {
+                for (int i = 0; i < M; ++i) {
+                    C[i + j * ldc] = czero;
+                }
+            }
+        }
+        else {
+            for (int j = 0; j < N; ++j) {
+                for (int i = 0; i < M; ++i) {
+                    C[i + j * ldc] = CMUL(C[i + j * ldc], beta, 0, 0);
+                }
+            }
+        }
+        return;
+    }
+    alignas(256) /*thread_local*/ static float A_pack[MC * KC * 2];
+    alignas(256) /*thread_local*/ static float B_pack[KC * NC * 2];
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int j = 0; j < N; j += NC) {
+        int current_N = std::min(NC, N - j);
+        int N_pad = (current_N + 15) & ~15;
+        for (int k = 0; k < K; k += KC) {
+            int current_K = std::min(KC, K - k);
+            size_t panel_stride_B = 32 * (size_t)current_K;
+            int beta_mode = (k == 0) ? ((beta == czero) ? 0 : (beta != cone ? 1 : 2)) : 2;
+
+            for (int jj = 0; jj < current_N; jj += 16) {
+                float *__restrict B_out = &B_pack[(jj / 16) * panel_stride_B];
+                for (int kk = 0; kk < current_K; ++kk) {
+                    for (int bc = 0; bc < 16; ++bc) {
+                        cfloat val = (jj + bc < current_N) ? b[(j + jj + bc) * ldb + k + kk] : czero;
+                        B_out[kk * 32 + bc] = creal(val);
+                        B_out[kk * 32 + 16 + bc] = conjb ? -cimag(val) : cimag(val);
+                    }
+                }
+            }
+            for (int i = 0; i < M; i += MC) {
+                int current_M = std::min(MC, M - i);
+                int M_pad = (current_M + 15) & ~15;
+                size_t panel_stride_A = 32 * (size_t)current_K;
+                for (int ii = 0; ii < current_M; ii += 16) {
+                    float *__restrict A_out = &A_pack[(ii / 16) * panel_stride_A];
+                    for (int kk = 0; kk < current_K; ++kk) {
+                        for (int br = 0; br < 16; ++br) {
+                            cfloat val = (ii + br < current_M) ? CMUL(A[(i + ii + br) * lda + k + kk], alpha, conja, 0) : czero;
+                            A_out[kk * 32 + br] = creal(val);
+                            A_out[kk * 32 + 16 + br] = cimag(val);
+                        }
+                    }
+                }
+                for (int jj = 0; jj < N_pad; jj += 16) {
+                    int current_N_block = std::min(16, current_N - jj);
+                    float *B_ptr = &B_pack[(jj / 16) * panel_stride_B];
+                    for (int ii = 0; ii < M_pad; ii += 16) {
+                        int current_M_block = std::min(16, current_M - ii);
+                        float *A_ptr = &A_pack[(ii / 16) * panel_stride_A];
+                        cfloat *C_ptr = &C[(i + ii) + (j + jj) * ldc];
+                        if (current_M_block == 16 && current_N_block == 16) {
+                            cgemm_sme_compute_16x16_tile(current_K, A_ptr, B_ptr, C_ptr, ldc, beta_mode, &beta);
+                        }
+                        else {
+                            alignas(256) cfloat C_buffer[256];
+                            for (int idx = 0; idx < 256; ++idx) {
+                                C_buffer[idx] = czero;
+                            }
+                            if (beta_mode != 0) {
                                 for (int bc = 0; bc < current_N_block; ++bc) {
                                     for (int br = 0; br < current_M_block; ++br) {
                                         C_buffer[br + bc * 16] = C_ptr[br + bc * ldc];
@@ -204,10 +364,27 @@ void cgemm_sme_NN(int M, int N, int K, cfloat alpha, const cfloat *A, int lda, c
     }
 }
 
-void cgemm_sme_TN(int M, int N, int K, cfloat alpha, const cfloat *A, int lda, const cfloat *b, int ldb, cfloat beta, cfloat *C, int ldc)
+void cgemm_sme_NT(int M, int N, int K, const cfloat alpha, const cfloat *A, int lda, const cfloat *b, int ldb, const cfloat beta, cfloat *C, int ldc, bool conja, bool conjb)
 {
-    alignas(256) thread_local static float A_pack[MC * KC * 2];
-    alignas(256) thread_local static float B_pack[KC * NC * 2];
+    if (alpha == czero || K == 0) {
+        if (beta == czero) {
+            for (int j = 0; j < N; ++j) {
+                for (int i = 0; i < M; ++i) {
+                    C[i + j * ldc] = czero;
+                }
+            }
+        }
+        else {
+            for (int j = 0; j < N; ++j) {
+                for (int i = 0; i < M; ++i) {
+                    C[i + j * ldc] *= beta;
+                }
+            }
+        }
+        return;
+    }
+    alignas(256) /*thread_local*/ static float A_pack[MC * KC * 2];
+    alignas(256) /*thread_local*/ static float B_pack[KC * NC * 2];
 #pragma omp parallel for schedule(dynamic, 1)
     for (int j = 0; j < N; j += NC) {
         int current_N = std::min(NC, N - j);
@@ -215,15 +392,15 @@ void cgemm_sme_TN(int M, int N, int K, cfloat alpha, const cfloat *A, int lda, c
         for (int k = 0; k < K; k += KC) {
             int current_K = std::min(KC, K - k);
             size_t panel_stride_B = 32 * (size_t)current_K;
-            int beta_mode = (k == 0) ? ((beta == cfloat(0, 0)) ? 0 : (beta != cfloat(1, 0) ? 1 : 2)) : 2;
+            int beta_mode = (k == 0) ? ((beta == czero) ? 0 : (beta != cone ? 1 : 2)) : 2;
 
             for (int jj = 0; jj < current_N; jj += 16) {
                 float *__restrict B_out = &B_pack[(jj / 16) * panel_stride_B];
-                for (int kk = 0; kk < current_K; ++kk) {
+                for (int kk = 0; kk < current_K; kk++) {
                     for (int bc = 0; bc < 16; ++bc) {
-                        cfloat val = (jj + bc < current_N) ? b[(j + jj + bc) * ldb + k + kk] : cfloat(0, 0);
-                        B_out[kk * 32 + bc] = val.real();
-                        B_out[kk * 32 + 16 + bc] = val.imag();
+                        cfloat val = (jj + bc < current_N) ? b[(k + kk) * ldb + j + jj + bc] : czero;
+                        B_out[kk * 32 + bc] = creal(val);
+                        B_out[kk * 32 + 16 + bc] = (conjb) ? -cimag(val) : cimag(val);
                     }
                 }
             }
@@ -233,11 +410,11 @@ void cgemm_sme_TN(int M, int N, int K, cfloat alpha, const cfloat *A, int lda, c
                 size_t panel_stride_A = 32 * (size_t)current_K;
                 for (int ii = 0; ii < current_M; ii += 16) {
                     float *__restrict A_out = &A_pack[(ii / 16) * panel_stride_A];
-                    for (int kk = 0; kk < current_K; ++kk) {
+                    for (int kk = 0; kk < current_K; kk++) {
                         for (int br = 0; br < 16; ++br) {
-                            cfloat val = (ii + br < current_M) ? A[(i + ii + br) * lda + k + kk] * alpha : cfloat(0, 0);
-                            A_out[kk * 32 + br] = val.real();
-                            A_out[kk * 32 + 16 + br] = val.imag();
+                            cfloat val = (ii + br < current_M) ? CMUL(A[(k + kk) * lda + i + ii + br], alpha, conja, 0) : czero;
+                            A_out[kk * 32 + br] = creal(val);
+                            A_out[kk * 32 + 16 + br] = cimag(val);
                         }
                     }
                 }
@@ -255,14 +432,15 @@ void cgemm_sme_TN(int M, int N, int K, cfloat alpha, const cfloat *A, int lda, c
                             alignas(256) cfloat C_buffer[256];
                             if (beta_mode != 0) {
                                 for (int idx = 0; idx < 256; ++idx) {
-                                    C_buffer[idx] = cfloat(0, 0);
-                                }
-                                for (int bc = 0; bc < current_N_block; ++bc) {
-                                    for (int br = 0; br < current_M_block; ++br) {
-                                        C_buffer[br + bc * 16] = C_ptr[br + bc * ldc];
-                                    }
+                                    C_buffer[idx] = czero;
                                 }
                             }
+                            for (int bc = 0; bc < current_N_block; ++bc) {
+                                for (int br = 0; br < current_M_block; ++br) {
+                                    C_buffer[br + bc * 16] = C_ptr[br + bc * ldc];
+                                }
+                            }
+
                             cgemm_sme_compute_16x16_tile(current_K, A_ptr, B_ptr, C_buffer, 16, beta_mode, &beta);
                             for (int bc = 0; bc < current_N_block; ++bc) {
                                 for (int br = 0; br < current_M_block; ++br) {
@@ -277,10 +455,27 @@ void cgemm_sme_TN(int M, int N, int K, cfloat alpha, const cfloat *A, int lda, c
     }
 }
 
-void cgemm_sme_NT(int M, int N, int K, cfloat alpha, const cfloat *A, int lda, const cfloat *b, int ldb, cfloat beta, cfloat *C, int ldc)
+void cgemm_sme_TT(int M, int N, int K, const cfloat alpha, const cfloat *A, int lda, const cfloat *b, int ldb, const cfloat beta, cfloat *C, int ldc, bool conja, bool conjb)
 {
-    alignas(256) thread_local static float A_pack[MC * KC * 2];
-    alignas(256) thread_local static float B_pack[KC * NC * 2];
+    if (alpha == czero || K == 0) {
+        if (beta == czero) {
+            for (int j = 0; j < N; ++j) {
+                for (int i = 0; i < M; ++i) {
+                    C[i + j * ldc] = czero;
+                }
+            }
+        }
+        else {
+            for (int j = 0; j < N; ++j) {
+                for (int i = 0; i < M; ++i) {
+                    C[i + j * ldc] *= beta;
+                }
+            }
+        }
+        return;
+    }
+    alignas(256) /*thread_local*/ static float A_pack[MC * KC * 2];
+    alignas(256) /*thread_local*/ static float B_pack[KC * NC * 2];
 #pragma omp parallel for schedule(dynamic, 1)
     for (int j = 0; j < N; j += NC) {
         int current_N = std::min(NC, N - j);
@@ -288,15 +483,15 @@ void cgemm_sme_NT(int M, int N, int K, cfloat alpha, const cfloat *A, int lda, c
         for (int k = 0; k < K; k += KC) {
             int current_K = std::min(KC, K - k);
             size_t panel_stride_B = 32 * (size_t)current_K;
-            int beta_mode = (k == 0) ? ((beta == cfloat(0, 0)) ? 0 : (beta != cfloat(1, 0) ? 1 : 2)) : 2;
+            int beta_mode = (k == 0) ? ((beta == czero) ? 0 : (beta != cone ? 1 : 2)) : 2;
 
             for (int jj = 0; jj < current_N; jj += 16) {
                 float *__restrict B_out = &B_pack[(jj / 16) * panel_stride_B];
-                for (int kk = 0; kk < current_K; ++kk) {
+                for (int kk = 0; kk < current_K; kk++) {
                     for (int bc = 0; bc < 16; ++bc) {
-                        cfloat val = (jj + bc < current_N) ? b[(k + kk) * ldb + j + jj + bc] : cfloat(0, 0);
-                        B_out[kk * 32 + bc] = val.real();
-                        B_out[kk * 32 + 16 + bc] = val.imag();
+                        cfloat val = (jj + bc < current_N) ? b[(k + kk) * ldb + j + jj + bc] : czero;
+                        B_out[kk * 32 + bc] = creal(val);
+                        B_out[kk * 32 + 16 + bc] = (conjb) ? -cimag(val) : cimag(val);
                     }
                 }
             }
@@ -306,11 +501,11 @@ void cgemm_sme_NT(int M, int N, int K, cfloat alpha, const cfloat *A, int lda, c
                 size_t panel_stride_A = 32 * (size_t)current_K;
                 for (int ii = 0; ii < current_M; ii += 16) {
                     float *__restrict A_out = &A_pack[(ii / 16) * panel_stride_A];
-                    for (int kk = 0; kk < current_K; ++kk) {
+                    for (int kk = 0; kk < current_K; kk++) {
                         for (int br = 0; br < 16; ++br) {
-                            cfloat val = (ii + br < current_M) ? A[(k + kk) * lda + i + ii + br] * alpha : cfloat(0, 0);
-                            A_out[kk * 32 + br] = val.real();
-                            A_out[kk * 32 + 16 + br] = val.imag();
+                            cfloat val = (ii + br < current_M) ? CMUL(A[(i + ii + br) * lda + k + kk], alpha, conja, 0) : czero;
+                            A_out[kk * 32 + br] = creal(val);
+                            A_out[kk * 32 + 16 + br] = cimag(val);
                         }
                     }
                 }
@@ -328,14 +523,15 @@ void cgemm_sme_NT(int M, int N, int K, cfloat alpha, const cfloat *A, int lda, c
                             alignas(256) cfloat C_buffer[256];
                             if (beta_mode != 0) {
                                 for (int idx = 0; idx < 256; ++idx) {
-                                    C_buffer[idx] = cfloat(0, 0);
-                                }
-                                for (int bc = 0; bc < current_N_block; ++bc) {
-                                    for (int br = 0; br < current_M_block; ++br) {
-                                        C_buffer[br + bc * 16] = C_ptr[br + bc * ldc];
-                                    }
+                                    C_buffer[idx] = czero;
                                 }
                             }
+                            for (int bc = 0; bc < current_N_block; ++bc) {
+                                for (int br = 0; br < current_M_block; ++br) {
+                                    C_buffer[br + bc * 16] = C_ptr[br + bc * ldc];
+                                }
+                            }
+
                             cgemm_sme_compute_16x16_tile(current_K, A_ptr, B_ptr, C_buffer, 16, beta_mode, &beta);
                             for (int bc = 0; bc < current_N_block; ++bc) {
                                 for (int br = 0; br < current_M_block; ++br) {
@@ -350,93 +546,28 @@ void cgemm_sme_NT(int M, int N, int K, cfloat alpha, const cfloat *A, int lda, c
     }
 }
 
-void cgemm_sme_TT(int M, int N, int K, cfloat alpha, const cfloat *A, int lda, const cfloat *b, int ldb, cfloat beta, cfloat *C, int ldc)
-{
-    alignas(256) thread_local static float A_pack[MC * KC * 2];
-    alignas(256) thread_local static float B_pack[KC * NC * 2];
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int j = 0; j < N; j += NC) {
-        int current_N = std::min(NC, N - j);
-        int N_pad = (current_N + 15) & ~15;
-        for (int k = 0; k < K; k += KC) {
-            int current_K = std::min(KC, K - k);
-            size_t panel_stride_B = 32 * (size_t)current_K;
-            int beta_mode = (k == 0) ? ((beta == cfloat(0, 0)) ? 0 : (beta != cfloat(1, 0) ? 1 : 2)) : 2;
-
-            for (int jj = 0; jj < current_N; jj += 16) {
-                float *__restrict B_out = &B_pack[(jj / 16) * panel_stride_B];
-                for (int kk = 0; kk < current_K; ++kk) {
-                    for (int bc = 0; bc < 16; ++bc) {
-                        cfloat val = (jj + bc < current_N) ? b[(k + kk) * ldb + j + jj + bc] : cfloat(0, 0);
-                        B_out[kk * 32 + bc] = val.real();
-                        B_out[kk * 32 + 16 + bc] = val.imag();
-                    }
-                }
-            }
-            for (int i = 0; i < M; i += MC) {
-                int current_M = std::min(MC, M - i);
-                int M_pad = (current_M + 15) & ~15;
-                size_t panel_stride_A = 32 * (size_t)current_K;
-                for (int ii = 0; ii < current_M; ii += 16) {
-                    float *__restrict A_out = &A_pack[(ii / 16) * panel_stride_A];
-                    for (int kk = 0; kk < current_K; ++kk) {
-                        for (int br = 0; br < 16; ++br) {
-                            cfloat val = (ii + br < current_M) ? A[(i + ii + br) * lda + k + kk] * alpha : cfloat(0, 0);
-                            A_out[kk * 32 + br] = val.real();
-                            A_out[kk * 32 + 16 + br] = val.imag();
-                        }
-                    }
-                }
-                for (int jj = 0; jj < N_pad; jj += 16) {
-                    int current_N_block = std::min(16, current_N - jj);
-                    float *B_ptr = &B_pack[(jj / 16) * panel_stride_B];
-                    for (int ii = 0; ii < M_pad; ii += 16) {
-                        int current_M_block = std::min(16, current_M - ii);
-                        float *A_ptr = &A_pack[(ii / 16) * panel_stride_A];
-                        cfloat *C_ptr = &C[(i + ii) + (j + jj) * ldc];
-                        if (current_M_block == 16 && current_N_block == 16) {
-                            cgemm_sme_compute_16x16_tile(current_K, A_ptr, B_ptr, C_ptr, ldc, beta_mode, &beta);
-                        }
-                        else {
-                            alignas(256) cfloat C_buffer[256];
-                            if (beta_mode != 0) {
-                                for (int idx = 0; idx < 256; ++idx) {
-                                    C_buffer[idx] = cfloat(0, 0);
-                                }
-                                for (int bc = 0; bc < current_N_block; ++bc) {
-                                    for (int br = 0; br < current_M_block; ++br) {
-                                        C_buffer[br + bc * 16] = C_ptr[br + bc * ldc];
-                                    }
-                                }
-                            }
-                            cgemm_sme_compute_16x16_tile(current_K, A_ptr, B_ptr, C_buffer, 16, beta_mode, &beta);
-                            for (int bc = 0; bc < current_N_block; ++bc) {
-                                for (int br = 0; br < current_M_block; ++br) {
-                                    C_ptr[br + bc * ldc] = C_buffer[br + bc * 16];
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-extern "C" void cgemm_(const char *transa, const char *transb, const int *m, const int *n, const int *k, const cfloat *alpha, const cfloat *a, const int *lda, const cfloat *b, const int *ldb, const cfloat *beta, cfloat *c, const int *ldc)
+extern "C" void cgemm_(const char *transa, const char *transb, const blasint *m, const blasint *n, const blasint *k, const cfloat *alpha, const cfloat *a, const blasint *lda, const cfloat *b, const blasint *ldb, const cfloat *beta, cfloat *c, const blasint *ldc)
 {
     bool trans_a = (*transa == 'T' || *transa == 't' || *transa == 'C' || *transa == 'c');
     bool trans_b = (*transb == 'T' || *transb == 't' || *transb == 'C' || *transb == 'c');
     if (!trans_a && !trans_b) {
-        cgemm_sme_NN(*m, *n, *k, *alpha, a, *lda, b, *ldb, *beta, c, *ldc);
+        bool conja = (*transa == 'R' || *transa == 'r');
+        bool conjb = (*transb == 'R' || *transb == 'r');
+        cgemm_sme_NN(*m, *n, *k, *alpha, a, *lda, b, *ldb, *beta, c, *ldc, conja, conjb);
     }
     else if (trans_a && !trans_b) {
-        cgemm_sme_TN(*m, *n, *k, *alpha, a, *lda, b, *ldb, *beta, c, *ldc);
+        bool conja = (*transa == 'C' || *transa == 'c');
+        bool conjb = (*transb == 'R' || *transb == 'r');
+        cgemm_sme_TN(*m, *n, *k, *alpha, a, *lda, b, *ldb, *beta, c, *ldc, conja, conjb);
     }
     else if (!trans_a && trans_b) {
-        cgemm_sme_NT(*m, *n, *k, *alpha, a, *lda, b, *ldb, *beta, c, *ldc);
+        bool conja = (*transa == 'R' || *transa == 'r');
+        bool conjb = (*transb == 'C' || *transb == 'c');
+        cgemm_sme_NT(*m, *n, *k, *alpha, a, *lda, b, *ldb, *beta, c, *ldc, conja, conjb);
     }
     else {
-        cgemm_sme_TT(*m, *n, *k, *alpha, a, *lda, b, *ldb, *beta, c, *ldc);
+        bool conja = (*transa == 'C' || *transa == 'c');
+        bool conjb = (*transb == 'C' || *transb == 'c');
+        cgemm_sme_TT(*m, *n, *k, *alpha, a, *lda, b, *ldb, *beta, c, *ldc, conja, conjb);
     }
 }

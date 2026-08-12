@@ -1,9 +1,11 @@
 #include <algorithm>
 #include <arm_neon.h>
 #include <cstddef>
+#include <cstdio>
+#include <cstring>
 
-#define KERNEL_ALPHA 0
-#define USE_VECTORIZED_PACKING 1
+#define USE_AGGRESSIVE_CLOBBERING 1
+
 
 struct SMEGuard
 {
@@ -33,196 +35,217 @@ constexpr int NC = 1024;
 // ========================================================================
 // 16x16 PURE-SME MACRO-KERNEL (Fused Beta Scaling)
 // ========================================================================
-inline void dgemm_sme_compute_16x16_tile(int current_K, const double *A_ptr, const double *B_ptr, double *C_ptr, ptrdiff_t ldc, int beta_mode, const double *beta_ptr)
+[[gnu::noinline]] static void dgemm_sme_compute_16x16_tile(int current_K, const double *A_ptr, const double *B_ptr, double *C_ptr, ptrdiff_t ldc, int beta_mode, const double *beta_ptr)
 {
     ptrdiff_t ldc_bytes = ldc * sizeof(double);
-    SMEGuard __stream_guard; // RAII guard automatically calls smstart/smstop
+    // SMEGuard __stream_guard; // RAII guard automatically calls smstart/smstop
 
-    asm volatile(
-    // Enable all 64-bit (double precision) lanes in predicate register p0
-    "ptrue p0.d\n\t"
+    asm volatile("smstart\n\t"
+                 // Enable all 64-bit (double precision) lanes in predicate register p0
+                 "ptrue p0.d\n\t"
 
-    // =========================================================
-    // PHASE 1: INITIALIZE 'ZA' ACCUMULATOR
-    // =========================================================
-    "cmp %w[beta_mode], #0\n\t"
-    "b.eq 10f\n\t" // Jump to zero_za
-    "cmp %w[beta_mode], #1\n\t"
-    "b.eq 11f\n\t" // Jump to scale_beta
-    "b 12f\n\t"    // Jump to direct_load (default)
+                 // =========================================================
+                 // PHASE 1: INITIALIZE 'ZA' ACCUMULATOR
+                 // =========================================================
+                 "cmp %w[beta_mode], #0\n\t"
+                 "b.eq 10f\n\t" // Jump to zero_za
+                 "cmp %w[beta_mode], #1\n\t"
+                 "b.eq 11f\n\t" // Jump to scale_beta
+                 "b 12f\n\t"    // Jump to direct_load (default)
 
-    // --- PATH 0: beta == 0.0 (Instant Zero) ---
-    "10:\n\t"
-    "zero {za}\n\t"
-    "b 19f\n\t" // Done with Phase 1
+                 // --- PATH 0: beta == 0.0 (Instant Zero) ---
+                 "10:\n\t"
+                 "zero {za}\n\t"
+                 "b 19f\n\t" // Done with Phase 1
 
-    // --- PATH 1: beta != 1.0 (Vectorized Load & Scale) ---
-    "11:\n\t"
-    "ld1rd z31.d, p0/z, [%[beta_ptr]]\n\t" // Load and replicate beta into z31
-    "mov w12, #0\n\t"
-    "mov x13, %[c]\n\t"
+                 // --- PATH 1: beta != 1.0 (Vectorized Load & Scale) ---
+                 "11:\n\t"
+                 "ld1rd z31.d, p0/z, [%[beta_ptr]]\n\t" // Load and replicate beta into z31
+                 "mov w12, #0\n\t"
+                 "mov x13, %[c]\n\t"
 
-    "110:\n\t"
-    "ld1d z0.d, p0/z, [x13]\n\t"
-    "fmul z0.d, p0/m, z0.d, z31.d\n\t"
-    "mova za0v.d[w12, 0], p0/m, z0.d\n\t"
+                 "110:\n\t"
+                 "ld1d z0.d, p0/z, [x13]\n\t"
+                 "fmul z0.d, p0/m, z0.d, z31.d\n\t"
+                 "mova za0v.d[w12, 0], p0/m, z0.d\n\t"
 
-    "add x14, x13, #64\n\t"
-    "ld1d z1.d, p0/z, [x14]\n\t"
-    "fmul z1.d, p0/m, z1.d, z31.d\n\t"
-    "mova za2v.d[w12, 0], p0/m, z1.d\n\t"
+                 "add x14, x13, #64\n\t"
+                 "ld1d z1.d, p0/z, [x14]\n\t"
+                 "fmul z1.d, p0/m, z1.d, z31.d\n\t"
+                 "mova za2v.d[w12, 0], p0/m, z1.d\n\t"
 
-    "add x13, x13, %[ldc_bytes]\n\t"
-    "add w12, w12, #1\n\t"
-    "cmp w12, #8\n\t"
-    "b.ne 110b\n\t"
+                 "add x13, x13, %[ldc_bytes]\n\t"
+                 "add w12, w12, #1\n\t"
+                 "cmp w12, #8\n\t"
+                 "b.ne 110b\n\t"
 
-    "mov w15, #0\n\t"
-    "111:\n\t"
-    "ld1d z0.d, p0/z, [x13]\n\t"
-    "fmul z0.d, p0/m, z0.d, z31.d\n\t"
-    "mova za1v.d[w15, 0], p0/m, z0.d\n\t"
+                 "mov w15, #0\n\t"
+                 "111:\n\t"
+                 "ld1d z0.d, p0/z, [x13]\n\t"
+                 "fmul z0.d, p0/m, z0.d, z31.d\n\t"
+                 "mova za1v.d[w15, 0], p0/m, z0.d\n\t"
 
-    "add x14, x13, #64\n\t"
-    "ld1d z1.d, p0/z, [x14]\n\t"
-    "fmul z1.d, p0/m, z1.d, z31.d\n\t"
-    "mova za3v.d[w15, 0], p0/m, z1.d\n\t"
+                 "add x14, x13, #64\n\t"
+                 "ld1d z1.d, p0/z, [x14]\n\t"
+                 "fmul z1.d, p0/m, z1.d, z31.d\n\t"
+                 "mova za3v.d[w15, 0], p0/m, z1.d\n\t"
 
-    "add x13, x13, %[ldc_bytes]\n\t"
-    "add w15, w15, #1\n\t"
-    "cmp w15, #8\n\t"
-    "b.ne 111b\n\t"
-    "b 19f\n\t" // Done with Phase 1
+                 "add x13, x13, %[ldc_bytes]\n\t"
+                 "add w15, w15, #1\n\t"
+                 "cmp w15, #8\n\t"
+                 "b.ne 111b\n\t"
+                 "b 19f\n\t" // Done with Phase 1
 
-    // --- PATH 2: k > 0 or beta == 1.0 (Standard Direct Load) ---
-    "12:\n\t"
-    "mov w12, #0\n\t"
-    "mov x13, %[c]\n\t"
+                 // --- PATH 2: k > 0 or beta == 1.0 (Standard Direct Load) ---
+                 "12:\n\t"
+                 "mov w12, #0\n\t"
+                 "mov x13, %[c]\n\t"
 
-    "100:\n\t"
-    "ld1d {za0v.d[w12, 0]}, p0/z, [x13]\n\t"
-    "add x14, x13, #64\n\t"
-    "ld1d {za2v.d[w12, 0]}, p0/z, [x14]\n\t"
-    "add x13, x13, %[ldc_bytes]\n\t"
-    "add w12, w12, #1\n\t"
-    "cmp w12, #8\n\t"
-    "b.ne 100b\n\t"
+                 "100:\n\t"
+                 "ld1d {za0v.d[w12, 0]}, p0/z, [x13]\n\t"
+                 "add x14, x13, #64\n\t"
+                 "ld1d {za2v.d[w12, 0]}, p0/z, [x14]\n\t"
+                 "add x13, x13, %[ldc_bytes]\n\t"
+                 "add w12, w12, #1\n\t"
+                 "cmp w12, #8\n\t"
+                 "b.ne 100b\n\t"
 
-    "mov w15, #0\n\t"
-    "101:\n\t"
-    "ld1d {za1v.d[w15, 0]}, p0/z, [x13]\n\t"
-    "add x14, x13, #64\n\t"
-    "ld1d {za3v.d[w15, 0]}, p0/z, [x14]\n\t"
-    "add x13, x13, %[ldc_bytes]\n\t"
-    "add w15, w15, #1\n\t"
-    "cmp w15, #8\n\t"
-    "b.ne 101b\n\t"
+                 "mov w15, #0\n\t"
+                 "101:\n\t"
+                 "ld1d {za1v.d[w15, 0]}, p0/z, [x13]\n\t"
+                 "add x14, x13, #64\n\t"
+                 "ld1d {za3v.d[w15, 0]}, p0/z, [x14]\n\t"
+                 "add x13, x13, %[ldc_bytes]\n\t"
+                 "add w15, w15, #1\n\t"
+                 "cmp w15, #8\n\t"
+                 "b.ne 101b\n\t"
 
-    "19:\n\t" // Entry point for Phase 2
+                 "19:\n\t" // Entry point for Phase 2
 
-    // =========================================================
-    // PHASE 2: COMPUTE (ZA += A * B)
-    // =========================================================
-    "mov w10, %w[k]\n\t"
-    "cbz w10, 3f\n\t"
+                 // =========================================================
+                 // PHASE 2: COMPUTE (ZA += A * B)
+                 // =========================================================
+                 "mov w10, %w[k]\n\t"
+                 "cbz w10, 3f\n\t"
 
-    "lsr w11, w10, #2\n\t"
-    "cbz w11, 12f\n\t"
+                 "lsr w11, w10, #2\n\t"
+                 "cbz w11, 12f\n\t"
 
-    "11:\n\t"
-    "ld1d z0.d, p0/z, [%[a], #0, mul vl]\n\t"
-    "ld1d z1.d, p0/z, [%[a], #1, mul vl]\n\t"
-    "ld1d z2.d, p0/z, [%[b], #0, mul vl]\n\t"
-    "ld1d z3.d, p0/z, [%[b], #1, mul vl]\n\t"
+                 "11:\n\t"
+                 "ld1d z0.d, p0/z, [%[a], #0, mul vl]\n\t"
+                 "ld1d z1.d, p0/z, [%[a], #1, mul vl]\n\t"
+                 "ld1d z2.d, p0/z, [%[b], #0, mul vl]\n\t"
+                 "ld1d z3.d, p0/z, [%[b], #1, mul vl]\n\t"
 
-    "ld1d z4.d, p0/z, [%[a], #2, mul vl]\n\t"
-    "ld1d z5.d, p0/z, [%[a], #3, mul vl]\n\t"
-    "ld1d z6.d, p0/z, [%[b], #2, mul vl]\n\t"
-    "ld1d z7.d, p0/z, [%[b], #3, mul vl]\n\t"
+                 "ld1d z4.d, p0/z, [%[a], #2, mul vl]\n\t"
+                 "ld1d z5.d, p0/z, [%[a], #3, mul vl]\n\t"
+                 "ld1d z6.d, p0/z, [%[b], #2, mul vl]\n\t"
+                 "ld1d z7.d, p0/z, [%[b], #3, mul vl]\n\t"
 
-    "ld1d z8.d, p0/z, [%[a], #4, mul vl]\n\t"
-    "ld1d z9.d, p0/z, [%[a], #5, mul vl]\n\t"
-    "ld1d z10.d, p0/z, [%[b], #4, mul vl]\n\t"
-    "ld1d z11.d, p0/z, [%[b], #5, mul vl]\n\t"
+                 "ld1d z8.d, p0/z, [%[a], #4, mul vl]\n\t"
+                 "ld1d z9.d, p0/z, [%[a], #5, mul vl]\n\t"
+                 "ld1d z10.d, p0/z, [%[b], #4, mul vl]\n\t"
+                 "ld1d z11.d, p0/z, [%[b], #5, mul vl]\n\t"
 
-    "ld1d z12.d, p0/z, [%[a], #6, mul vl]\n\t"
-    "ld1d z13.d, p0/z, [%[a], #7, mul vl]\n\t"
-    "ld1d z14.d, p0/z, [%[b], #6, mul vl]\n\t"
-    "ld1d z15.d, p0/z, [%[b], #7, mul vl]\n\t"
+                 "ld1d z12.d, p0/z, [%[a], #6, mul vl]\n\t"
+                 "ld1d z13.d, p0/z, [%[a], #7, mul vl]\n\t"
+                 "ld1d z14.d, p0/z, [%[b], #6, mul vl]\n\t"
+                 "ld1d z15.d, p0/z, [%[b], #7, mul vl]\n\t"
 
-    "fmopa za0.d, p0/m, p0/m, z0.d, z2.d\n\t"
-    "fmopa za1.d, p0/m, p0/m, z0.d, z3.d\n\t"
-    "fmopa za2.d, p0/m, p0/m, z1.d, z2.d\n\t"
-    "fmopa za3.d, p0/m, p0/m, z1.d, z3.d\n\t"
+                 "fmopa za0.d, p0/m, p0/m, z0.d, z2.d\n\t"
+                 "fmopa za1.d, p0/m, p0/m, z0.d, z3.d\n\t"
+                 "fmopa za2.d, p0/m, p0/m, z1.d, z2.d\n\t"
+                 "fmopa za3.d, p0/m, p0/m, z1.d, z3.d\n\t"
 
-    "fmopa za0.d, p0/m, p0/m, z4.d, z6.d\n\t"
-    "fmopa za1.d, p0/m, p0/m, z4.d, z7.d\n\t"
-    "fmopa za2.d, p0/m, p0/m, z5.d, z6.d\n\t"
-    "fmopa za3.d, p0/m, p0/m, z5.d, z7.d\n\t"
+                 "fmopa za0.d, p0/m, p0/m, z4.d, z6.d\n\t"
+                 "fmopa za1.d, p0/m, p0/m, z4.d, z7.d\n\t"
+                 "fmopa za2.d, p0/m, p0/m, z5.d, z6.d\n\t"
+                 "fmopa za3.d, p0/m, p0/m, z5.d, z7.d\n\t"
 
-    "fmopa za0.d, p0/m, p0/m, z8.d, z10.d\n\t"
-    "fmopa za1.d, p0/m, p0/m, z8.d, z11.d\n\t"
-    "fmopa za2.d, p0/m, p0/m, z9.d, z10.d\n\t"
-    "fmopa za3.d, p0/m, p0/m, z9.d, z11.d\n\t"
+                 "fmopa za0.d, p0/m, p0/m, z8.d, z10.d\n\t"
+                 "fmopa za1.d, p0/m, p0/m, z8.d, z11.d\n\t"
+                 "fmopa za2.d, p0/m, p0/m, z9.d, z10.d\n\t"
+                 "fmopa za3.d, p0/m, p0/m, z9.d, z11.d\n\t"
 
-    "fmopa za0.d, p0/m, p0/m, z12.d, z14.d\n\t"
-    "fmopa za1.d, p0/m, p0/m, z12.d, z15.d\n\t"
-    "fmopa za2.d, p0/m, p0/m, z13.d, z14.d\n\t"
-    "fmopa za3.d, p0/m, p0/m, z13.d, z15.d\n\t"
+                 "fmopa za0.d, p0/m, p0/m, z12.d, z14.d\n\t"
+                 "fmopa za1.d, p0/m, p0/m, z12.d, z15.d\n\t"
+                 "fmopa za2.d, p0/m, p0/m, z13.d, z14.d\n\t"
+                 "fmopa za3.d, p0/m, p0/m, z13.d, z15.d\n\t"
 
-    "add %[a], %[a], #512\n\t"
-    "add %[b], %[b], #512\n\t"
-    "subs w11, w11, #1\n\t"
-    "b.ne 11b\n\t"
+                 "add %[a], %[a], #512\n\t"
+                 "add %[b], %[b], #512\n\t"
+                 "subs w11, w11, #1\n\t"
+                 "b.ne 11b\n\t"
 
-    // --- Remainder Loop ---
-    "12:\n\t"
-    "and w10, w10, #3\n\t"
-    "cbz w10, 3f\n\t"
+                 // --- Remainder Loop ---
+                 "12:\n\t"
+                 "and w10, w10, #3\n\t"
+                 "cbz w10, 3f\n\t"
 
-    "13:\n\t"
-    "ld1d z0.d, p0/z, [%[a], #0, mul vl]\n\t"
-    "ld1d z1.d, p0/z, [%[a], #1, mul vl]\n\t"
-    "ld1d z2.d, p0/z, [%[b], #0, mul vl]\n\t"
-    "ld1d z3.d, p0/z, [%[b], #1, mul vl]\n\t"
-    "fmopa za0.d, p0/m, p0/m, z0.d, z2.d\n\t"
-    "fmopa za1.d, p0/m, p0/m, z0.d, z3.d\n\t"
-    "fmopa za2.d, p0/m, p0/m, z1.d, z2.d\n\t"
-    "fmopa za3.d, p0/m, p0/m, z1.d, z3.d\n\t"
-    "add %[a], %[a], #128\n\t"
-    "add %[b], %[b], #128\n\t"
-    "subs w10, w10, #1\n\t"
-    "b.ne 13b\n\t"
+                 "13:\n\t"
+                 "ld1d z0.d, p0/z, [%[a], #0, mul vl]\n\t"
+                 "ld1d z1.d, p0/z, [%[a], #1, mul vl]\n\t"
+                 "ld1d z2.d, p0/z, [%[b], #0, mul vl]\n\t"
+                 "ld1d z3.d, p0/z, [%[b], #1, mul vl]\n\t"
+                 "fmopa za0.d, p0/m, p0/m, z0.d, z2.d\n\t"
+                 "fmopa za1.d, p0/m, p0/m, z0.d, z3.d\n\t"
+                 "fmopa za2.d, p0/m, p0/m, z1.d, z2.d\n\t"
+                 "fmopa za3.d, p0/m, p0/m, z1.d, z3.d\n\t"
+                 "add %[a], %[a], #128\n\t"
+                 "add %[b], %[b], #128\n\t"
+                 "subs w10, w10, #1\n\t"
+                 "b.ne 13b\n\t"
 
-    // =========================================================
-    // PHASE 3: STORE 'ZA' ACCUMULATOR BACK TO MATRIX 'C'
-    // =========================================================
-    "3:\n\t"
-    "mov w12, #0\n\t"
-    "mov x13, %[c]\n\t"
+                 // =========================================================
+                 // PHASE 3: STORE 'ZA' ACCUMULATOR BACK TO MATRIX 'C'
+                 // =========================================================
+                 "3:\n\t"
+                 "mov w12, #0\n\t"
+                 "mov x13, %[c]\n\t"
 
-    "200:\n\t"
-    "st1d {za0v.d[w12, 0]}, p0, [x13]\n\t"
-    "add x14, x13, #64\n\t"
-    "st1d {za2v.d[w12, 0]}, p0, [x14]\n\t"
-    "add x13, x13, %[ldc_bytes]\n\t"
-    "add w12, w12, #1\n\t"
-    "cmp w12, #8\n\t"
-    "b.ne 200b\n\t"
+                 "200:\n\t"
+                 "st1d {za0v.d[w12, 0]}, p0, [x13]\n\t"
+                 "add x14, x13, #64\n\t"
+                 "st1d {za2v.d[w12, 0]}, p0, [x14]\n\t"
+                 "add x13, x13, %[ldc_bytes]\n\t"
+                 "add w12, w12, #1\n\t"
+                 "cmp w12, #8\n\t"
+                 "b.ne 200b\n\t"
 
-    "mov w15, #0\n\t"
-    "201:\n\t"
-    "st1d {za1v.d[w15, 0]}, p0, [x13]\n\t"
-    "add x14, x13, #64\n\t"
-    "st1d {za3v.d[w15, 0]}, p0, [x14]\n\t"
-    "add x13, x13, %[ldc_bytes]\n\t"
-    "add w15, w15, #1\n\t"
-    "cmp w15, #8\n\t"
-    "b.ne 201b\n\t"
+                 "mov w15, #0\n\t"
+                 "201:\n\t"
+                 "st1d {za1v.d[w15, 0]}, p0, [x13]\n\t"
+                 "add x14, x13, #64\n\t"
+                 "st1d {za3v.d[w15, 0]}, p0, [x14]\n\t"
+                 "add x13, x13, %[ldc_bytes]\n\t"
+                 "add w15, w15, #1\n\t"
+                 "cmp w15, #8\n\t"
+                 "b.ne 201b\n\t"
+                 "smstop\n\t"
 
+#if USE_AGGRESSIVE_CLOBBERING
+    // Use +&r earlyclobber to prevent output/input register overlap mapping
+    : [a] "+&r"(A_ptr), [b] "+&r"(B_ptr)
+    : [k] "r"(current_K), [c] "r"(C_ptr), [ldc_bytes] "r"(ldc_bytes), [beta_mode] "r"(beta_mode), [beta_ptr] "r"(beta_ptr)
+
+    // Massive clobber list to fully shield against Clang's IPRA and Alias tracking
+    : "x10", "x12", "x13", "x14", "x15", "memory", "cc",
+    // Clobber NEON/Scalar aliases explicitly for Apple Clang
+    "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+    // Clobber SME Scalable registers
+    "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z10", "z11", "z12", "z13", "z14", "z15", "z16", "z17", "z18", "z19", "z20", "z21", "z22", "z23", "z24", "z25", "z26", "z27", "z28", "z29", "z30", "z31",
+    // Clobber predicates and ZA state
+    "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13", "p14", "p15", "za");
+#else
     : [a] "+r"(A_ptr), [b] "+r"(B_ptr)
     : [k] "r"(current_K), [c] "r"(C_ptr), [ldc_bytes] "r"(ldc_bytes), [beta_mode] "r"(beta_mode), [beta_ptr] "r"(beta_ptr)
-    : "x10", "x11", "w12", "x13", "x14", "w15", "p0", "memory", "cc", "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z10", "z11", "z12", "z13", "z14", "z15", "z31", "za");
+    // Updated Clobber list to cover all the new registers utilized
+    // : "x10", "w12", "x13", "x14", "x15", "p0", "memory", "cc", "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z10", "z11", "z12", "z13", "z14", "z15", "z30", "z31", "za");
+    : "x10", "w12", "x13", "x14", "x15", "p0", "memory", "cc", "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z30", "z31", "za");
+#endif
+    // : [a] "+r"(A_ptr), [b] "+r"(B_ptr)
+    // : [k] "r"(current_K), [c] "r"(C_ptr), [ldc_bytes] "r"(ldc_bytes), [beta_mode] "r"(beta_mode), [beta_ptr] "r"(beta_ptr)
+    // : "x10", "x11", "w12", "x13", "x14", "w15", "p0", "memory", "cc", "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z10", "z11", "z12", "z13", "z14", "z15", "z31", "za");
 }
 
 // ========================================================================
@@ -230,9 +253,8 @@ inline void dgemm_sme_compute_16x16_tile(int current_K, const double *A_ptr, con
 // ========================================================================
 void dgemm_sme_NN(int M, int N, int K, double alpha, const double *A, int lda, const double *B, int ldb, double beta, double *C, int ldc)
 {
-#if PROFILING
-    CALI_CXX_MARK_FUNCTION;
-#endif
+
+
     // Hardware bypass for skipped main loops
     if (alpha == 0.0 || K == 0) {
         if (beta != 1.0) {
@@ -245,21 +267,19 @@ void dgemm_sme_NN(int M, int N, int K, double alpha, const double *A, int lda, c
         return;
     }
 
-    alignas(256) thread_local static double A_pack[MC * KC];
-    alignas(256) thread_local static double B_pack[KC * NC];
+    alignas(256) /*thread_local*/ double A_pack[MC * KC];
+    alignas(256) /*thread_local*/ double B_pack[KC * NC];
 
-#pragma omp parallel for schedule(dynamic, 1)
+    // #pragma omp parallel for schedule(dynamic, 1)
     for (int j = 0; j < N; j += NC) {
-#if PROFILING
-        CALI_MARK_BEGIN("loop_j");
-#endif
+
+
         int current_N = std::min(NC, N - j);
         int N_pad = (current_N + 15) & ~15;
 
         for (int k = 0; k < K; k += KC) {
-#if PROFILING
-            CALI_MARK_BEGIN("loop_k");
-#endif
+
+
             int current_K = std::min(KC, K - k);
             ptrdiff_t panel_stride_B = 16 * (ptrdiff_t)current_K;
 
@@ -274,10 +294,7 @@ void dgemm_sme_NN(int M, int N, int K, double alpha, const double *A, int lda, c
                 }
             }
 
-#if PROFILING
-            CALI_MARK_BEGIN("pack_B");
-#endif
-#if USE_VECTORIZED_PACKING
+            memset(B_pack, 0, KC * NC * sizeof(double));
             int N_main = current_N & ~15;
             for (int jj = 0; jj < N_main; jj += 16) {
                 double *__restrict B_out = &B_pack[(jj / 16) * panel_stride_B];
@@ -323,53 +340,16 @@ void dgemm_sme_NN(int M, int N, int K, double alpha, const double *A, int lda, c
                     }
                 }
             }
-#else
-            int N_main = current_N & ~15;
-            for (int jj = 0; jj < N_main; jj += 16) {
-                double *__restrict B_out = &B_pack[(jj / 16) * panel_stride_B];
-                for (int bc = 0; bc < 16; ++bc) {
-                    const double *__restrict B_col = &B[(j + jj + bc) * (ptrdiff_t)ldb + k];
-                    for (int kk = 0; kk < current_K; ++kk) {
-                        B_out[kk * 16 + bc] = B_col[kk];
-                    }
-                }
-            }
-            if (N_main < current_N) {
-                int jj = N_main;
-                double *__restrict B_out = &B_pack[(jj / 16) * panel_stride_B];
-                for (int bc = 0; bc < 16; ++bc) {
-                    if (jj + bc < current_N) {
-                        const double *__restrict B_col = &B[(j + jj + bc) * (ptrdiff_t)ldb + k];
-                        for (int kk = 0; kk < current_K; ++kk) {
-                            B_out[kk * 16 + bc] = B_col[kk];
-                        }
-                    }
-                    else {
-                        for (int kk = 0; kk < current_K; ++kk) {
-                            B_out[kk * 16 + bc] = 0.0;
-                        }
-                    }
-                }
-            }
-#endif
-#if PROFILING
-            CALI_MARK_END("pack_B");
-#endif
 
             for (int i = 0; i < M; i += MC) {
-#if PROFILING
-                CALI_MARK_BEGIN("loop_i");
-#endif
+
                 int current_M = std::min(MC, M - i);
                 int M_pad = (current_M + 15) & ~15;
                 ptrdiff_t panel_stride_A = 16 * (ptrdiff_t)current_K;
 
-#if PROFILING
-                CALI_MARK_BEGIN("pack_A");
-#endif
-#if USE_VECTORIZED_PACKING
-                float64x2_t valpha = vdupq_n_f64(alpha);
 
+                float64x2_t valpha = vdupq_n_f64(alpha);
+                // memset(A_pack, 0, MC * KC * sizeof(double));
                 int M_main = current_M & ~15;
                 for (int ii = 0; ii < M_main; ii += 16) {
                     double *__restrict A_out = &A_pack[(ii / 16) * panel_stride_A];
@@ -412,53 +392,21 @@ void dgemm_sme_NN(int M, int N, int K, double alpha, const double *A, int lda, c
                         }
                     }
                 }
-#else
-                int M_main = current_M & ~15;
-                for (int ii = 0; ii < M_main; ii += 16) {
-                    double *__restrict A_out = &A_pack[(ii / 16) * panel_stride_A];
-                    for (int kk = 0; kk < current_K; ++kk) {
-                        const double *__restrict A_col = &A[(k + kk) * (ptrdiff_t)lda + i + ii];
-                        for (int br = 0; br < 16; ++br) {
-                            A_out[kk * 16 + br] = A_col[br] * alpha;
-                        }
-                    }
-                }
-                if (M_main < current_M) {
-                    int ii = M_main;
-                    double *__restrict A_out = &A_pack[(ii / 16) * panel_stride_A];
-                    for (int kk = 0; kk < current_K; ++kk) {
-                        const double *__restrict A_col = &A[(k + kk) * (ptrdiff_t)lda + i + ii];
-                        int br = 0;
-                        for (; br < current_M - ii; ++br) {
-                            A_out[kk * 16 + br] = A_col[br] * alpha;
-                        }
-                        for (; br < 16; ++br) {
-                            A_out[kk * 16 + br] = 0.0;
-                        }
-                    }
-                }
-#endif
-#if PROFILING
-                CALI_MARK_END("pack_A");
-#endif
 
                 for (int jj = 0; jj < N_pad; jj += 16) {
-#if PROFILING
-                    CALI_MARK_BEGIN("loop_jj");
-#endif
+
+
                     int current_N_block = std::min(16, current_N - jj);
                     double *B_ptr = &B_pack[(jj / 16) * panel_stride_B];
 
                     for (int ii = 0; ii < M_pad; ii += 16) {
-#if PROFILING
-                        CALI_MARK_BEGIN("loop_ii");
-#endif
+
+
                         int current_M_block = std::min(16, current_M - ii);
                         double *A_ptr = &A_pack[(ii / 16) * panel_stride_A];
                         double *C_ptr = &C[(i + ii) + (j + jj) * ldc];
-#if PROFILING
-                        CALI_MARK_BEGIN("kernel");
-#endif
+
+
                         if (current_M_block == 16 && current_N_block == 16) {
                             dgemm_sme_compute_16x16_tile(current_K, A_ptr, B_ptr, C_ptr, ldc, beta_mode, &beta);
                         }
@@ -483,28 +431,10 @@ void dgemm_sme_NN(int M, int N, int K, double alpha, const double *A, int lda, c
                                 }
                             }
                         }
-#if PROFILING
-                        CALI_MARK_END("kernel");
-#endif
-#if PROFILING
-                        CALI_MARK_END("loop_ii");
-#endif
                     }
-#if PROFILING
-                    CALI_MARK_END("loop_jj");
-#endif
                 }
-#if PROFILING
-                CALI_MARK_END("loop_i");
-#endif
             }
-#if PROFILING
-            CALI_MARK_END("loop_k");
-#endif
         }
-#if PROFILING
-        CALI_MARK_END("loop_j");
-#endif
     }
 }
 
@@ -524,10 +454,10 @@ void dgemm_sme_TN(int M, int N, int K, double alpha, const double *A, int lda, c
         return;
     }
 
-    alignas(256) thread_local static double A_pack[MC * KC];
-    alignas(256) thread_local static double B_pack[KC * NC];
+    alignas(256) /*thread_local*/ static double A_pack[MC * KC];
+    alignas(256) /*thread_local*/ static double B_pack[KC * NC];
 
-#pragma omp parallel for schedule(dynamic, 1)
+    // #pragma omp parallel for schedule(dynamic, 1)
     for (int j = 0; j < N; j += NC) {
         int current_N = std::min(NC, N - j);
         int N_pad = (current_N + 15) & ~15;
@@ -546,7 +476,7 @@ void dgemm_sme_TN(int M, int N, int K, double alpha, const double *A, int lda, c
                 }
             }
 
-#if USE_VECTORIZED_PACKING
+
             int N_main = current_N & ~15;
             for (int jj = 0; jj < N_main; jj += 16) {
                 double *__restrict B_out = &B_pack[(jj / 16) * panel_stride_B];
@@ -592,42 +522,13 @@ void dgemm_sme_TN(int M, int N, int K, double alpha, const double *A, int lda, c
                     }
                 }
             }
-#else
-            int N_main = current_N & ~15;
-            for (int jj = 0; jj < N_main; jj += 16) {
-                double *__restrict B_out = &B_pack[(jj / 16) * panel_stride_B];
-                for (int bc = 0; bc < 16; ++bc) {
-                    const double *__restrict B_col = &B[(j + jj + bc) * (ptrdiff_t)ldb + k];
-                    for (int kk = 0; kk < current_K; ++kk) {
-                        B_out[kk * 16 + bc] = B_col[kk];
-                    }
-                }
-            }
-            if (N_main < current_N) {
-                int jj = N_main;
-                double *__restrict B_out = &B_pack[(jj / 16) * panel_stride_B];
-                for (int bc = 0; bc < 16; ++bc) {
-                    if (jj + bc < current_N) {
-                        const double *__restrict B_col = &B[(j + jj + bc) * (ptrdiff_t)ldb + k];
-                        for (int kk = 0; kk < current_K; ++kk) {
-                            B_out[kk * 16 + bc] = B_col[kk];
-                        }
-                    }
-                    else {
-                        for (int kk = 0; kk < current_K; ++kk) {
-                            B_out[kk * 16 + bc] = 0.0;
-                        }
-                    }
-                }
-            }
-#endif
 
             for (int i = 0; i < M; i += MC) {
                 int current_M = std::min(MC, M - i);
                 int M_pad = (current_M + 15) & ~15;
                 ptrdiff_t panel_stride_A = 16 * (ptrdiff_t)current_K;
 
-#if USE_VECTORIZED_PACKING
+
                 int M_main = current_M & ~15;
                 for (int ii = 0; ii < M_main; ii += 16) {
                     double *__restrict A_out = &A_pack[(ii / 16) * panel_stride_A];
@@ -671,35 +572,6 @@ void dgemm_sme_TN(int M, int N, int K, double alpha, const double *A, int lda, c
                         }
                     }
                 }
-#else
-                int M_main = current_M & ~15;
-                for (int ii = 0; ii < M_main; ii += 16) {
-                    double *__restrict A_out = &A_pack[(ii / 16) * panel_stride_A];
-                    for (int br = 0; br < 16; ++br) {
-                        const double *__restrict A_row = &A[(i + ii + br) * (ptrdiff_t)lda + k];
-                        for (int kk = 0; kk < current_K; ++kk) {
-                            A_out[kk * 16 + br] = A_row[kk] * alpha;
-                        }
-                    }
-                }
-                if (M_main < current_M) {
-                    int ii = M_main;
-                    double *__restrict A_out = &A_pack[(ii / 16) * panel_stride_A];
-                    for (int br = 0; br < 16; ++br) {
-                        if (ii + br < current_M) {
-                            const double *__restrict A_row = &A[(i + ii + br) * (ptrdiff_t)lda + k];
-                            for (int kk = 0; kk < current_K; ++kk) {
-                                A_out[kk * 16 + br] = A_row[kk] * alpha;
-                            }
-                        }
-                        else {
-                            for (int kk = 0; kk < current_K; ++kk) {
-                                A_out[kk * 16 + br] = 0.0;
-                            }
-                        }
-                    }
-                }
-#endif
 
                 for (int jj = 0; jj < N_pad; jj += 16) {
                     int current_N_block = std::min(16, current_N - jj);
@@ -777,7 +649,7 @@ void dgemm_sme_NT(int M, int N, int K, double alpha, const double *A, int lda, c
                 }
             }
 
-#if USE_VECTORIZED_PACKING
+
             int N_main = current_N & ~15;
             for (int jj = 0; jj < N_main; jj += 16) {
                 double *__restrict B_out = &B_pack[(jj / 16) * panel_stride_B];
@@ -819,39 +691,13 @@ void dgemm_sme_NT(int M, int N, int K, double alpha, const double *A, int lda, c
                     }
                 }
             }
-#else
-            int N_main = current_N & ~15;
-            for (int jj = 0; jj < N_main; jj += 16) {
-                double *__restrict B_out = &B_pack[(jj / 16) * panel_stride_B];
-                for (int kk = 0; kk < current_K; ++kk) {
-                    const double *__restrict B_row = &B[(k + kk) * (ptrdiff_t)ldb + j + jj];
-                    for (int bc = 0; bc < 16; ++bc) {
-                        B_out[kk * 16 + bc] = B_row[bc];
-                    }
-                }
-            }
-            if (N_main < current_N) {
-                int jj = N_main;
-                double *__restrict B_out = &B_pack[(jj / 16) * panel_stride_B];
-                for (int kk = 0; kk < current_K; ++kk) {
-                    const double *__restrict B_row = &B[(k + kk) * (ptrdiff_t)ldb + j + jj];
-                    int bc = 0;
-                    for (; bc < current_N - jj; ++bc) {
-                        B_out[kk * 16 + bc] = B_row[bc];
-                    }
-                    for (; bc < 16; ++bc) {
-                        B_out[kk * 16 + bc] = 0.0;
-                    }
-                }
-            }
-#endif
 
             for (int i = 0; i < M; i += MC) {
                 int current_M = std::min(MC, M - i);
                 int M_pad = (current_M + 15) & ~15;
                 ptrdiff_t panel_stride_A = 16 * (ptrdiff_t)current_K;
 
-#if USE_VECTORIZED_PACKING
+
                 float64x2_t valpha = vdupq_n_f64(alpha);
 
                 int M_main = current_M & ~15;
@@ -895,32 +741,6 @@ void dgemm_sme_NT(int M, int N, int K, double alpha, const double *A, int lda, c
                         }
                     }
                 }
-#else
-                int M_main = current_M & ~15;
-                for (int ii = 0; ii < M_main; ii += 16) {
-                    double *__restrict A_out = &A_pack[(ii / 16) * panel_stride_A];
-                    for (int kk = 0; kk < current_K; ++kk) {
-                        const double *__restrict A_col = &A[(k + kk) * (ptrdiff_t)lda + i + ii];
-                        for (int br = 0; br < 16; ++br) {
-                            A_out[kk * 16 + br] = A_col[br] * alpha;
-                        }
-                    }
-                }
-                if (M_main < current_M) {
-                    int ii = M_main;
-                    double *__restrict A_out = &A_pack[(ii / 16) * panel_stride_A];
-                    for (int kk = 0; kk < current_K; ++kk) {
-                        const double *__restrict A_col = &A[(k + kk) * (ptrdiff_t)lda + i + ii];
-                        int br = 0;
-                        for (; br < current_M - ii; ++br) {
-                            A_out[kk * 16 + br] = A_col[br] * alpha;
-                        }
-                        for (; br < 16; ++br) {
-                            A_out[kk * 16 + br] = 0.0;
-                        }
-                    }
-                }
-#endif
 
                 for (int jj = 0; jj < N_pad; jj += 16) {
                     int current_N_block = std::min(16, current_N - jj);
@@ -998,7 +818,7 @@ void dgemm_sme_TT(int M, int N, int K, double alpha, const double *A, int lda, c
                 }
             }
 
-#if USE_VECTORIZED_PACKING
+
             int N_main = current_N & ~15;
             for (int jj = 0; jj < N_main; jj += 16) {
                 double *__restrict B_out = &B_pack[(jj / 16) * panel_stride_B];
@@ -1031,39 +851,13 @@ void dgemm_sme_TT(int M, int N, int K, double alpha, const double *A, int lda, c
                     }
                 }
             }
-#else
-            int N_main = current_N & ~15;
-            for (int jj = 0; jj < N_main; jj += 16) {
-                double *__restrict B_out = &B_pack[(jj / 16) * panel_stride_B];
-                for (int kk = 0; kk < current_K; ++kk) {
-                    const double *__restrict B_row = &B[(k + kk) * (ptrdiff_t)ldb + j + jj];
-                    for (int bc = 0; bc < 16; ++bc) {
-                        B_out[kk * 16 + bc] = B_row[bc];
-                    }
-                }
-            }
-            if (N_main < current_N) {
-                int jj = N_main;
-                double *__restrict B_out = &B_pack[(jj / 16) * panel_stride_B];
-                for (int kk = 0; kk < current_K; ++kk) {
-                    const double *__restrict B_row = &B[(k + kk) * (ptrdiff_t)ldb + j + jj];
-                    int bc = 0;
-                    for (; bc < current_N - jj; ++bc) {
-                        B_out[kk * 16 + bc] = B_row[bc];
-                    }
-                    for (; bc < 16; ++bc) {
-                        B_out[kk * 16 + bc] = 0.0;
-                    }
-                }
-            }
-#endif
 
             for (int i = 0; i < M; i += MC) {
                 int current_M = std::min(MC, M - i);
                 int M_pad = (current_M + 15) & ~15;
                 ptrdiff_t panel_stride_A = 16 * (ptrdiff_t)current_K;
 
-#if USE_VECTORIZED_PACKING
+
                 int M_main = current_M & ~15;
                 for (int ii = 0; ii < M_main; ii += 16) {
                     double *__restrict A_out = &A_pack[(ii / 16) * panel_stride_A];
@@ -1107,35 +901,6 @@ void dgemm_sme_TT(int M, int N, int K, double alpha, const double *A, int lda, c
                         }
                     }
                 }
-#else
-                int M_main = current_M & ~15;
-                for (int ii = 0; ii < M_main; ii += 16) {
-                    double *__restrict A_out = &A_pack[(ii / 16) * panel_stride_A];
-                    for (int br = 0; br < 16; ++br) {
-                        const double *__restrict A_row = &A[(i + ii + br) * (ptrdiff_t)lda + k];
-                        for (int kk = 0; kk < current_K; ++kk) {
-                            A_out[kk * 16 + br] = A_row[kk] * alpha;
-                        }
-                    }
-                }
-                if (M_main < current_M) {
-                    int ii = M_main;
-                    double *__restrict A_out = &A_pack[(ii / 16) * panel_stride_A];
-                    for (int br = 0; br < 16; ++br) {
-                        if (ii + br < current_M) {
-                            const double *__restrict A_row = &A[(i + ii + br) * (ptrdiff_t)lda + k];
-                            for (int kk = 0; kk < current_K; ++kk) {
-                                A_out[kk * 16 + br] = A_row[kk] * alpha;
-                            }
-                        }
-                        else {
-                            for (int kk = 0; kk < current_K; ++kk) {
-                                A_out[kk * 16 + br] = 0.0;
-                            }
-                        }
-                    }
-                }
-#endif
 
                 for (int jj = 0; jj < N_pad; jj += 16) {
                     int current_N_block = std::min(16, current_N - jj);

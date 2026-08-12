@@ -1,2 +1,6 @@
 .vscode
-build
+.cache
+.clangd
+.removed
+.DS_Store
+builds

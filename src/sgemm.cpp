@@ -2,6 +2,7 @@
 #include <arm_neon.h>
 #include <cstddef>
 
+#define USE_AGGRESSIVE_CLOBBERING 1
 
 struct SMEGuard
 {
@@ -21,12 +22,13 @@ constexpr int MC = 512;
 constexpr int KC = 1024;
 constexpr int NC = 2048;
 
-inline void sgemm_sme_compute_32x32_tile(int current_K, const float *A_ptr, const float *B_ptr, float *C_ptr, size_t ldc, int beta_mode, const float *beta_ptr)
+[[gnu::noinline]] static void sgemm_sme_compute_32x32_tile(int current_K, const float *A_ptr, const float *B_ptr, float *C_ptr, size_t ldc, int beta_mode, const float *beta_ptr)
 {
     size_t ldc_bytes = ldc * sizeof(float);
-    SMEGuard __stream_guard;
+    // SMEGuard __stream_guard;
 
-    asm volatile("ptrue p0.s\n\t"
+    asm volatile("smstart\n\t"
+                 "ptrue p0.s\n\t"
                  "cmp %w[beta_mode], #0\n\t"
                  "b.eq 10f\n\t"
                  "cmp %w[beta_mode], #1\n\t"
@@ -129,9 +131,30 @@ inline void sgemm_sme_compute_32x32_tile(int current_K, const float *A_ptr, cons
                  "add w15, w15, #1\n\t"
                  "cmp w15, #16\n\t"
                  "b.ne 201b\n\t"
+                 "smstop\n\t"
+#if USE_AGGRESSIVE_CLOBBERING
+    // Use +&r earlyclobber to prevent output/input register overlap mapping
+    : [a] "+&r"(A_ptr), [b] "+&r"(B_ptr)
+    : [k] "r"(current_K), [c] "r"(C_ptr), [ldc_bytes] "r"(ldc_bytes), [beta_mode] "r"(beta_mode), [beta_ptr] "r"(beta_ptr)
+
+    // Massive clobber list to fully shield against Clang's IPRA and Alias tracking
+    : "x10", "x12", "x13", "x14", "x15", "memory", "cc",
+    // Clobber NEON/Scalar aliases explicitly for Apple Clang
+    "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+    // Clobber SME Scalable registers
+    "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z10", "z11", "z12", "z13", "z14", "z15", "z16", "z17", "z18", "z19", "z20", "z21", "z22", "z23", "z24", "z25", "z26", "z27", "z28", "z29", "z30", "z31",
+    // Clobber predicates and ZA state
+    "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13", "p14", "p15", "za");
+#else
     : [a] "+r"(A_ptr), [b] "+r"(B_ptr)
     : [k] "r"(current_K), [c] "r"(C_ptr), [ldc_bytes] "r"(ldc_bytes), [beta_mode] "r"(beta_mode), [beta_ptr] "r"(beta_ptr)
-    : "x10", "w12", "x13", "x14", "w15", "p0", "memory", "cc", "z0", "z1", "z2", "z3", "z31", "za");
+    // Updated Clobber list to cover all the new registers utilized
+    // : "x10", "w12", "x13", "x14", "x15", "p0", "memory", "cc", "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z10", "z11", "z12", "z13", "z14", "z15", "z30", "z31", "za");
+    : "x10", "w12", "x13", "x14", "x15", "p0", "memory", "cc", "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z30", "z31", "za");
+#endif
+    // : [a] "+r"(A_ptr), [b] "+r"(B_ptr)
+    // : [k] "r"(current_K), [c] "r"(C_ptr), [ldc_bytes] "r"(ldc_bytes), [beta_mode] "r"(beta_mode), [beta_ptr] "r"(beta_ptr)
+    // : "x10", "w12", "x13", "x14", "w15", "p0", "memory", "cc", "z0", "z1", "z2", "z3", "z31", "za");
 }
 
 void sgemm_sme_NN(int M, int N, int K, float alpha, const float *A, int lda, const float *B, int ldb, float beta, float *C, int ldc)
