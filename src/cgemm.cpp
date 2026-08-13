@@ -50,7 +50,7 @@ struct SMEGuard
 };
 
 constexpr int MC = 256;
-constexpr int KC = 512;
+constexpr int KC = 2048;
 constexpr int NC = 1024;
 
 [[gnu::noinline]] static void cgemm_sme_compute_16x16_tile(int current_K, const float *A_ptr, const float *B_ptr, cfloat *C_ptr, size_t ldc, int beta_mode, const cfloat *beta_ptr)
