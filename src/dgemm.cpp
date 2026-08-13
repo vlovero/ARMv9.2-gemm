@@ -222,6 +222,7 @@ constexpr int NC = 1024;
                  "cmp w15, #8\n\t"
                  "b.ne 201b\n\t"
                  "smstop\n\t"
+                 "msr fpsr, xzr\n\t"
 
 #if USE_AGGRESSIVE_CLOBBERING
     // Use +&r earlyclobber to prevent output/input register overlap mapping
@@ -243,9 +244,6 @@ constexpr int NC = 1024;
     // : "x10", "w12", "x13", "x14", "x15", "p0", "memory", "cc", "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z10", "z11", "z12", "z13", "z14", "z15", "z30", "z31", "za");
     : "x10", "w12", "x13", "x14", "x15", "p0", "memory", "cc", "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z30", "z31", "za");
 #endif
-    // : [a] "+r"(A_ptr), [b] "+r"(B_ptr)
-    // : [k] "r"(current_K), [c] "r"(C_ptr), [ldc_bytes] "r"(ldc_bytes), [beta_mode] "r"(beta_mode), [beta_ptr] "r"(beta_ptr)
-    // : "x10", "x11", "w12", "x13", "x14", "w15", "p0", "memory", "cc", "z0", "z1", "z2", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z10", "z11", "z12", "z13", "z14", "z15", "z31", "za");
 }
 
 // ========================================================================

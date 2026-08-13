@@ -141,6 +141,7 @@ constexpr int NC = 512;
                  "cmp w12, #8\n\t"
                  "b.ne 200b\n\t"
                  "smstop\n\t"
+                 "msr fpsr, xzr\n\t"
 #if USE_AGGRESSIVE_CLOBBERING
     // Use +&r earlyclobber to prevent output/input register overlap mapping
     : [a] "+&r"(A_ptr), [b] "+&r"(B_ptr)
