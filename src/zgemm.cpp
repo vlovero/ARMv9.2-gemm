@@ -36,7 +36,7 @@ struct SMEGuard
 };
 
 constexpr int MC = 128;
-constexpr int KC = 256;
+constexpr int KC = 1024;
 constexpr int NC = 512;
 
 [[gnu::noinline]] static void zgemm_sme_compute_8x8_tile(int current_K, const double *A_ptr, const double *B_ptr, zdouble *C_ptr, size_t ldc, int beta_mode, const zdouble *beta_ptr)
@@ -178,8 +178,6 @@ static zdouble CDMUL(zdouble a, zdouble b, bool conja, bool conjb)
     return res;
 }
 
-// #pragma GCC push_options
-// #pragma GCC optimize("O0")
 static void zgemm_sme_NN(int M, int N, int K, const zdouble alpha, const zdouble *A, int lda, const zdouble *b, int ldb, const zdouble beta, zdouble *C, int ldc, bool conja, bool conjb)
 {
 
