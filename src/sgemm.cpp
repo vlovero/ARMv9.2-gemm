@@ -171,7 +171,7 @@ void sgemm_sme_NN(int M, int N, int K, float alpha, const float *A, int lda, con
     alignas(256) thread_local static float A_pack[MC * KC];
     alignas(256) thread_local static float B_pack[KC * NC];
 
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) collapse(2)
     for (int j = 0; j < N; j += NC) {
         int current_N = std::min(NC, N - j);
         int N_pad = (current_N + 31) & ~31;
@@ -180,6 +180,69 @@ void sgemm_sme_NN(int M, int N, int K, float alpha, const float *A, int lda, con
             size_t panel_stride_B = 32 * (size_t)current_K;
             int beta_mode = (k == 0) ? ((beta == 0.0f) ? 0 : (beta != 1.0f ? 1 : 2)) : 2;
 
+#if 1
+            int N_main = current_N & ~31;
+            for (int jj = 0; jj < N_main; jj += 32) {
+                float *__restrict B_out = &B_pack[(jj / 32) * panel_stride_B];
+
+                for (int kk = 0; kk < current_K; ++kk) {
+                    const float *__restrict B_in_ptr = &B[(j + jj) * (ptrdiff_t)ldb + k + kk];
+                    float *__restrict B_out_ptr = &B_out[kk * 32];
+
+                    ptrdiff_t ldb_sz = (ptrdiff_t)ldb;
+
+                    B_out_ptr[0] = B_in_ptr[0 * ldb_sz];
+                    B_out_ptr[1] = B_in_ptr[1 * ldb_sz];
+                    B_out_ptr[2] = B_in_ptr[2 * ldb_sz];
+                    B_out_ptr[3] = B_in_ptr[3 * ldb_sz];
+                    B_out_ptr[4] = B_in_ptr[4 * ldb_sz];
+                    B_out_ptr[5] = B_in_ptr[5 * ldb_sz];
+                    B_out_ptr[6] = B_in_ptr[6 * ldb_sz];
+                    B_out_ptr[7] = B_in_ptr[7 * ldb_sz];
+                    B_out_ptr[8] = B_in_ptr[8 * ldb_sz];
+                    B_out_ptr[9] = B_in_ptr[9 * ldb_sz];
+                    B_out_ptr[10] = B_in_ptr[10 * ldb_sz];
+                    B_out_ptr[11] = B_in_ptr[11 * ldb_sz];
+                    B_out_ptr[12] = B_in_ptr[12 * ldb_sz];
+                    B_out_ptr[13] = B_in_ptr[13 * ldb_sz];
+                    B_out_ptr[14] = B_in_ptr[14 * ldb_sz];
+                    B_out_ptr[15] = B_in_ptr[15 * ldb_sz];
+                    B_out_ptr[16] = B_in_ptr[16 * ldb_sz];
+                    B_out_ptr[17] = B_in_ptr[17 * ldb_sz];
+                    B_out_ptr[18] = B_in_ptr[18 * ldb_sz];
+                    B_out_ptr[19] = B_in_ptr[19 * ldb_sz];
+                    B_out_ptr[20] = B_in_ptr[20 * ldb_sz];
+                    B_out_ptr[21] = B_in_ptr[21 * ldb_sz];
+                    B_out_ptr[22] = B_in_ptr[22 * ldb_sz];
+                    B_out_ptr[23] = B_in_ptr[23 * ldb_sz];
+                    B_out_ptr[24] = B_in_ptr[24 * ldb_sz];
+                    B_out_ptr[25] = B_in_ptr[25 * ldb_sz];
+                    B_out_ptr[26] = B_in_ptr[26 * ldb_sz];
+                    B_out_ptr[27] = B_in_ptr[27 * ldb_sz];
+                    B_out_ptr[28] = B_in_ptr[28 * ldb_sz];
+                    B_out_ptr[29] = B_in_ptr[29 * ldb_sz];
+                    B_out_ptr[30] = B_in_ptr[30 * ldb_sz];
+                    B_out_ptr[31] = B_in_ptr[31 * ldb_sz];
+                }
+            }
+            if (N_main < current_N) {
+                int jj = N_main;
+                float *__restrict B_out = &B_pack[(jj / 32) * panel_stride_B];
+                for (int bc = 0; bc < 32; ++bc) {
+                    if (jj + bc < current_N) {
+                        const float *__restrict B_col = &B[(j + jj + bc) * (ptrdiff_t)ldb + k];
+                        for (int kk = 0; kk < current_K; ++kk) {
+                            B_out[kk * 32 + bc] = B_col[kk];
+                        }
+                    }
+                    else {
+                        for (int kk = 0; kk < current_K; ++kk) {
+                            B_out[kk * 32 + bc] = 0.0;
+                        }
+                    }
+                }
+            }
+#else
             int N_main = current_N & ~31;
             for (int jj = 0; jj < N_main; jj += 32) {
                 float *__restrict B_out = &B_pack[(jj / 32) * panel_stride_B];
@@ -206,7 +269,7 @@ void sgemm_sme_NN(int M, int N, int K, float alpha, const float *A, int lda, con
                     }
                 }
             }
-
+#endif
             for (int i = 0; i < M; i += MC) {
                 int current_M = std::min(MC, M - i);
                 int M_pad = (current_M + 31) & ~31;
@@ -219,9 +282,25 @@ void sgemm_sme_NN(int M, int N, int K, float alpha, const float *A, int lda, con
                     for (int kk = 0; kk < current_K; ++kk) {
                         const float *__restrict A_col = &A[(k + kk) * (size_t)lda + i + ii];
                         float *__restrict A_out_ptr = &A_out[kk * 32];
-                        for (int v = 0; v < 8; ++v) {
-                            vst1q_f32(&A_out_ptr[v * 4], vmulq_f32(vld1q_f32(&A_col[v * 4]), valpha));
-                        }
+                        // for (int v = 0; v < 8; ++v) {
+                        //     vst1q_f32(&A_out_ptr[v * 4], vmulq_f32(vld1q_f32(&A_col[v * 4]), valpha));
+                        // }
+                        float32x4_t v0 = vmulq_f32(vld1q_f32(&A_col[0 * 4]), valpha);
+                        float32x4_t v1 = vmulq_f32(vld1q_f32(&A_col[1 * 4]), valpha);
+                        float32x4_t v2 = vmulq_f32(vld1q_f32(&A_col[2 * 4]), valpha);
+                        float32x4_t v3 = vmulq_f32(vld1q_f32(&A_col[3 * 4]), valpha);
+                        float32x4_t v4 = vmulq_f32(vld1q_f32(&A_col[4 * 4]), valpha);
+                        float32x4_t v5 = vmulq_f32(vld1q_f32(&A_col[5 * 4]), valpha);
+                        float32x4_t v6 = vmulq_f32(vld1q_f32(&A_col[6 * 4]), valpha);
+                        float32x4_t v7 = vmulq_f32(vld1q_f32(&A_col[7 * 4]), valpha);
+                        vst1q_f32(&A_out_ptr[0 * 4], v0);
+                        vst1q_f32(&A_out_ptr[1 * 4], v1);
+                        vst1q_f32(&A_out_ptr[2 * 4], v2);
+                        vst1q_f32(&A_out_ptr[3 * 4], v3);
+                        vst1q_f32(&A_out_ptr[4 * 4], v4);
+                        vst1q_f32(&A_out_ptr[5 * 4], v5);
+                        vst1q_f32(&A_out_ptr[6 * 4], v6);
+                        vst1q_f32(&A_out_ptr[7 * 4], v7);
                     }
                 }
                 if (M_main < current_M) {
@@ -290,7 +369,7 @@ void sgemm_sme_TN(int M, int N, int K, float alpha, const float *A, int lda, con
     alignas(256) thread_local static float A_pack[MC * KC];
     alignas(256) thread_local static float B_pack[KC * NC];
 
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) collapse(2)
     for (int j = 0; j < N; j += NC) {
         int current_N = std::min(NC, N - j);
         int N_pad = (current_N + 31) & ~31;
@@ -411,7 +490,7 @@ void sgemm_sme_NT(int M, int N, int K, float alpha, const float *A, int lda, con
     alignas(256) thread_local static float A_pack[MC * KC];
     alignas(256) thread_local static float B_pack[KC * NC];
 
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) collapse(2)
     for (int j = 0; j < N; j += NC) {
         int current_N = std::min(NC, N - j);
         int N_pad = (current_N + 31) & ~31;
@@ -527,7 +606,7 @@ void sgemm_sme_TT(int M, int N, int K, float alpha, const float *A, int lda, con
     alignas(256) thread_local static float A_pack[MC * KC];
     alignas(256) thread_local static float B_pack[KC * NC];
 
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) collapse(2)
     for (int j = 0; j < N; j += NC) {
         int current_N = std::min(NC, N - j);
         int N_pad = (current_N + 31) & ~31;

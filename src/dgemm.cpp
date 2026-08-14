@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <arm_neon.h>
 #include <cstddef>
-#include <cstdio>
 #include <cstring>
 
 #define USE_AGGRESSIVE_CLOBBERING 1
@@ -268,7 +267,7 @@ void dgemm_sme_NN(int M, int N, int K, double alpha, const double *A, int lda, c
     alignas(256) /*thread_local*/ double A_pack[MC * KC];
     alignas(256) /*thread_local*/ double B_pack[KC * NC];
 
-    // #pragma omp parallel for schedule(dynamic, 1)
+    // #pragma omp parallel for schedule(dynamic, 1) collapse(2)
     for (int j = 0; j < N; j += NC) {
 
 
@@ -455,7 +454,7 @@ void dgemm_sme_TN(int M, int N, int K, double alpha, const double *A, int lda, c
     alignas(256) /*thread_local*/ static double A_pack[MC * KC];
     alignas(256) /*thread_local*/ static double B_pack[KC * NC];
 
-    // #pragma omp parallel for schedule(dynamic, 1)
+    // #pragma omp parallel for schedule(dynamic, 1) collapse(2)
     for (int j = 0; j < N; j += NC) {
         int current_N = std::min(NC, N - j);
         int N_pad = (current_N + 15) & ~15;
@@ -628,7 +627,7 @@ void dgemm_sme_NT(int M, int N, int K, double alpha, const double *A, int lda, c
     alignas(256) thread_local static double A_pack[MC * KC];
     alignas(256) thread_local static double B_pack[KC * NC];
 
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) collapse(2)
     for (int j = 0; j < N; j += NC) {
         int current_N = std::min(NC, N - j);
         int N_pad = (current_N + 15) & ~15;
@@ -797,7 +796,7 @@ void dgemm_sme_TT(int M, int N, int K, double alpha, const double *A, int lda, c
     alignas(256) thread_local static double A_pack[MC * KC];
     alignas(256) thread_local static double B_pack[KC * NC];
 
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) collapse(2)
     for (int j = 0; j < N; j += NC) {
         int current_N = std::min(NC, N - j);
         int N_pad = (current_N + 15) & ~15;

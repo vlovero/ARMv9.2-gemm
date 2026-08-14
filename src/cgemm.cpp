@@ -202,7 +202,7 @@ void cgemm_sme_NN(int M, int N, int K, const cfloat alpha, const cfloat *A, int 
 
     alignas(256) /*thread_local*/ static float A_pack[MC * KC * 2];
     alignas(256) /*thread_local*/ static float B_pack[KC * NC * 2];
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) collapse(2)
     for (int j = 0; j < N; j += NC) {
         int current_N = std::min(NC, N - j);
         int N_pad = (current_N + 15) & ~15;
@@ -292,7 +292,7 @@ void cgemm_sme_TN(int M, int N, int K, const cfloat alpha, const cfloat *A, int 
     }
     alignas(256) /*thread_local*/ static float A_pack[MC * KC * 2];
     alignas(256) /*thread_local*/ static float B_pack[KC * NC * 2];
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) collapse(2)
     for (int j = 0; j < N; j += NC) {
         int current_N = std::min(NC, N - j);
         int N_pad = (current_N + 15) & ~15;
@@ -382,7 +382,7 @@ void cgemm_sme_NT(int M, int N, int K, const cfloat alpha, const cfloat *A, int 
     }
     alignas(256) /*thread_local*/ static float A_pack[MC * KC * 2];
     alignas(256) /*thread_local*/ static float B_pack[KC * NC * 2];
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) collapse(2)
     for (int j = 0; j < N; j += NC) {
         int current_N = std::min(NC, N - j);
         int N_pad = (current_N + 15) & ~15;
@@ -473,7 +473,7 @@ void cgemm_sme_TT(int M, int N, int K, const cfloat alpha, const cfloat *A, int 
     }
     alignas(256) /*thread_local*/ static float A_pack[MC * KC * 2];
     alignas(256) /*thread_local*/ static float B_pack[KC * NC * 2];
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) collapse(2)
     for (int j = 0; j < N; j += NC) {
         int current_N = std::min(NC, N - j);
         int N_pad = (current_N + 15) & ~15;
